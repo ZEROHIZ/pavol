@@ -1,0 +1,29 @@
+services:
+  pavo2api:
+    build: .
+    container_name: pavo2api
+    ports:
+      - "${PAVO_PORT:-8000}:8000"
+    volumes:
+      # 持久化 SQLite 数据库（accounts / settings / request_logs / sessions）
+      - ./data:/app/data
+    extra_hosts:
+      # 允许容器内通过 http://host.docker.internal:端口 访问宿主机代理（如 Clash / v2ray）
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+    environment:
+      # 监听地址与端口
+      PAVO_HOST: "0.0.0.0"
+      PAVO_PORT: "8000"
+      # 数据目录（容器内需与上方 VOLUME 挂载路径一致）
+      PAVO_DATA_DIR: "/app/data"
+      # 初始管理员账号密码（仅首次初始化写入数据库，建议上线后在后台修改）
+      PAVO_ADMIN_USER: "${PAVO_ADMIN_USER:-admin}"
+      PAVO_ADMIN_PASS: "${PAVO_ADMIN_PASS:-admin123}"
+      # 对外 /v1/* 接口的默认 API Key（留空则在首次启动时自动生成 pavo- 开头的随机密钥）
+      PAVO_API_KEY: "${PAVO_API_KEY:-}"
+      # 上游 Pavo API 基础地址（一般保持默认即可）
+      PAVO_UPSTREAM_BASE_URL: "${PAVO_UPSTREAM_BASE_URL:-https://api.pixa-ai.work/api/v1}"
+      # SSE 流式保活 ping 间隔（秒），默认 15 秒发送一次 `: ping` 防止反代断流
+      PAVO_SSE_PING_INTERVAL: "${PAVO_SSE_PING_INTERVAL:-15}"
+      TZ: "Asia/Shanghai"
