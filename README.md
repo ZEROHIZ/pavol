@@ -46,7 +46,7 @@ python run.py
 ### 一行命令启动（`docker run`）
 
 ```bash
-docker run -d --name media-gateway --restart unless-stopped -p 8000:8000 -v "$(pwd)/data:/app/data" --add-host=host.docker.internal:host-gateway -e TZ=Asia/Shanghai <your-image>:latest
+docker run -d --name pavo2api --restart unless-stopped -p 8000:8000 -v "$(pwd)/data:/app/data" --add-host=host.docker.internal:host-gateway -e TZ=Asia/Shanghai -e PAVO_DATA_DIR=/app/data -e PAVO_ADMIN_USER=admin -e PAVO_ADMIN_PASS=admin123 -e PAVO_SSE_PING_INTERVAL=15 ghcr.io/zerohiz/pavol:latest
 ```
 
 > - 本地构建运行时：先执行 `docker build -t media-gateway:latest .`，再将 `<your-image>:latest` 替换为 `media-gateway:latest`。
