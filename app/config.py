@@ -2,12 +2,13 @@
 Pavo2API 全局配置模块。
 核心职责：
 1. 从环境变量读取服务监听地址、端口、数据目录、默认管理员凭证、API Key、上游地址与 SSE 保活间隔；
-2. 暴露路径常量（BASE_DIR、DATA_DIR、DB_PATH、WEB_DIR）与目录初始化辅助函数。
+2. 暴露应用版本号（APP_VERSION）、路径常量（BASE_DIR、DATA_DIR、DB_PATH、WEB_DIR）与目录初始化辅助函数。
 """
 
 import os
 from pathlib import Path
 
+APP_VERSION: str = "1.1.0"
 BASE_DIR: Path = Path(__file__).resolve().parent.parent
 WEB_DIR: Path = BASE_DIR / "web"
 

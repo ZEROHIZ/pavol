@@ -38,7 +38,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(
     title="Pavo2API",
     description="Pavo Web API 代理网关与多账号调度管理控制台",
-    version="1.0.0",
+    version=config.APP_VERSION,
     lifespan=lifespan,
 )
 
@@ -56,7 +56,7 @@ app.include_router(public_api_router)
 @app.get("/healthz")
 async def healthz() -> dict[str, Any]:
     """容器与负载均衡健康检查接口。"""
-    return {"ok": True, "status": "healthy"}
+    return {"ok": True, "status": "healthy", "version": config.APP_VERSION}
 
 
 @app.get("/favicon.ico", include_in_schema=False)

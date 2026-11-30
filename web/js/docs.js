@@ -1,9 +1,10 @@
 /*
  * Pavo2API 接口说明页面模块 (window.PavoPages.docs)
  * 核心职责：
- * 1. 动态展示当前 Base URL 与真实 API Key（默认脱敏可切换明文与一键复制）及 Auth Header 说明；
- * 2. 说明单账号并发 3、FIFO 排队、SSE `: ping` 保活与长视频异步 `/v1/tasks` 方案及模型参数速查表；
- * 3. 分组展示 Pavo 原生 API 与 OpenAI 兼容 API（含参数表、响应示例及带 cURL / Python / JavaScript 切换的多语言复制代码框）与错误码表。
+ * 1. 提供左侧吸顶目录导航与滚动联动高亮（不改动 URL hash，避免与顶层 Tab 路由冲突）；
+ * 2. 动态展示当前 Base URL 与真实 API Key（默认脱敏可切换明文与一键复制）及并发/长连接说明；
+ * 3. 详尽说明参考图片 (images)、参考音频 (audios) 的三种传参格式及 omni_to_video 模式的 creative_prompt_json 结构规范；
+ * 4. 分组展示 Pavo 原生 API 与 OpenAI 兼容 API（含参数表、响应示例、多语言切换复制代码框）与错误码表。
  */
 (function (global) {
   'use strict';
@@ -14,6 +15,9 @@
   let apiKey = '';
   let apiKeyVisible = false;
   let activeLangByEndpoint = {};
+  let activeNavId = 'doc-sec-connect';
+  let scrollHandler = null;
+  let programmaticScrollUntil = 0;
 
   function maskApiKey(key) {
     if (!key) return '未加载';
@@ -32,6 +36,7 @@
       {
         group: 'pavo',
         id: 'pavo-images-generate',
+        navLabel: '原生生图接口',
         method: 'POST',
         path: '/v1/images/generate',
         title: 'Pavo 原生生图接口',
@@ -40,7 +45,7 @@
           ['prompt', 'string', '是', '-', '图像生成提示词（1~20000 字符）'],
           ['ratio', 'string', '否', '"9:16"', '画幅比例：auto / 9:16 / 2:3 / 3:4 / 1:1 / 4:3 / 3:2 / 16:9 / 21:9'],
           ['resolution', 'string', '否', '"hd"', '分辨率：sd (1K) / hd (2K) / uhd (4K)'],
-          ['images', 'array', '否', 'null', '可选参考图列表，支持 URL、data:base64 或 /v1/files/upload 返回的 {url, meta_data}'],
+          ['images', 'array', '否', 'null', '参考图片列表，每项支持 URL、data:image/...;base64 或 /v1/files/upload 返回的 {url, meta_data}'],
           ['stream', 'boolean', '否', 'false', '是否以 SSE 流式返回排队、心跳与最终结果'],
           ['account_id', 'integer', '否', 'null', '指定执行的账号 ID，留空则按调度策略自动分配'],
           ['conversation_id', 'string', '否', 'null', '可选复用已有上游会话 ID'],
@@ -70,6 +75,7 @@
     "prompt": "一只戴着墨镜的橘猫坐在霓虹灯下的咖啡馆窗边，电影质感",
     "ratio": "9:16",
     "resolution": "hd",
+    "images": ["https://example.com/cat-ref.jpg"],
     "stream": false
   }'`,
           python: `import requests
@@ -81,6 +87,7 @@ resp = requests.post(
         "prompt": "一只戴着墨镜的橘猫坐在霓虹灯下的咖啡馆窗边，电影质感",
         "ratio": "9:16",
         "resolution": "hd",
+        "images": ["https://example.com/cat-ref.jpg"],
         "stream": False,
     },
     timeout=300,
@@ -96,20 +103,21 @@ print(resp.json())`,
     prompt: "一只戴着墨镜的橘猫坐在霓虹灯下的咖啡馆窗边，电影质感",
     ratio: "9:16",
     resolution: "hd",
+    images: ["https://example.com/cat-ref.jpg"],
     stream: false,
   }),
 });
-const data = await res.json();
-console.log(data);`,
+console.log(await res.json());`,
         },
       },
       {
         group: 'pavo',
         id: 'pavo-videos-generate',
+        navLabel: '原生视频生成',
         method: 'POST',
         path: '/v1/videos/generate',
         title: 'Pavo 原生视频生成接口',
-        desc: '使用 agnes-video-new-flash 模型生成视频，支持 omni_to_video（文生/全能参考）与 frames_to_video（首尾帧）两种模式。',
+        desc: '使用 agnes-video-new-flash 模型生成视频，支持 omni_to_video（文生/全能参考，支持图+音频+creative_prompt_json）与 frames_to_video（首尾帧）两种模式。',
         params: [
           ['prompt', 'string', '否', '""', '视频描述提示词（omni_to_video 推荐必填，frames_to_video 可选）'],
           ['mode', 'string', '否', '"omni_to_video"', '生成模式：omni_to_video 或 frames_to_video'],
@@ -117,8 +125,9 @@ console.log(data);`,
           ['duration', 'integer', '否', '4', '视频时长（秒，1~60，常用 4 / 5 / 10）'],
           ['resolution', 'string', '否', '"hd"', '分辨率：sd / hd / uhd'],
           ['sound', 'boolean', '否', 'true', '是否生成伴随音频'],
-          ['images', 'array', '条件必填', 'null', 'frames_to_video 必填（[首帧, 尾帧(可选)]）；omni_to_video 可选参考图'],
-          ['audios', 'array', '否', 'null', '仅 omni_to_video 支持的参考音频列表'],
+          ['images', 'array', '条件必填', 'null', 'frames_to_video 必填（[首帧, 尾帧(可选)]）；omni_to_video 可选参考图。支持 URL、data:base64 或 {url, meta_data}'],
+          ['audios', 'array', '否', 'null', '仅 omni_to_video 支持的参考音频列表，支持 URL、data:audio/...;base64 或 /v1/files/upload 返回对象'],
+          ['creative_prompt_json', 'string', '否', 'null', '仅 omni_to_video 有效：JSON 块数组字符串（见上方规范）。留空时后端自动按 [images(source_index=1..N), text, audios] 组装'],
           ['stream', 'boolean', '否', 'false', '是否返回 SSE 流（含 `: ping` 心跳保活）'],
         ],
         responseExample: JSON.stringify(
@@ -141,44 +150,66 @@ console.log(data);`,
   -H "Authorization: Bearer ${k}" \\
   -H "Content-Type: application/json" \\
   -d '{
-    "prompt": "镜头缓缓推进，海边日落金色波浪轻拍沙滩，4K 电影感",
+    "prompt": "参考图片1中的橘猫随音频节奏在霓虹街头跳舞，4K 电影感",
     "mode": "omni_to_video",
     "ratio": "16:9",
     "duration": 5,
     "resolution": "hd",
     "sound": true,
+    "images": ["https://example.com/cat.jpg"],
+    "audios": ["https://example.com/bgm.mp3"],
     "stream": false
   }'`,
-          python: `import requests
+          python: `import json, requests
+
+# omni_to_video 若不传 creative_prompt_json，后端会自动按 images -> text -> audios 组装；
+# 若需在文本中自定义图片/音频穿插顺序，可手动序列化 creative_prompt_json：
+creative_blocks = json.dumps([
+    {"type": "image", "url": "https://example.com/cat.jpg", "source_index": 1},
+    {"type": "text", "content": "橘猫随背景音乐节奏在霓虹街头跳舞"},
+    {"type": "audio", "url": "https://example.com/bgm.mp3"},
+], ensure_ascii=False)
 
 resp = requests.post(
     "${baseUrl}/v1/videos/generate",
     headers={"Authorization": "Bearer ${k}"},
     json={
-        "prompt": "镜头缓缓推进，海边日落金色波浪轻拍沙滩，4K 电影感",
+        "prompt": "橘猫随背景音乐节奏在霓虹街头跳舞",
         "mode": "omni_to_video",
         "ratio": "16:9",
         "duration": 5,
         "resolution": "hd",
         "sound": True,
+        "images": ["https://example.com/cat.jpg"],
+        "audios": ["https://example.com/bgm.mp3"],
+        "creative_prompt_json": creative_blocks,
         "stream": False,
     },
     timeout=1500,
 )
 print(resp.json())`,
-          javascript: `const res = await fetch("${baseUrl}/v1/videos/generate", {
+          javascript: `const creativePromptJson = JSON.stringify([
+  { type: "image", url: "https://example.com/cat.jpg", source_index: 1 },
+  { type: "text", content: "橘猫随背景音乐节奏在霓虹街头跳舞" },
+  { type: "audio", url: "https://example.com/bgm.mp3" },
+]);
+
+const res = await fetch("${baseUrl}/v1/videos/generate", {
   method: "POST",
   headers: {
     "Authorization": "Bearer ${k}",
     "Content-Type": "application/json",
   },
   body: JSON.stringify({
-    prompt: "镜头缓缓推进，海边日落金色波浪轻拍沙滩，4K 电影感",
+    prompt: "橘猫随背景音乐节奏在霓虹街头跳舞",
     mode: "omni_to_video",
     ratio: "16:9",
     duration: 5,
     resolution: "hd",
     sound: true,
+    images: ["https://example.com/cat.jpg"],
+    audios: ["https://example.com/bgm.mp3"],
+    creative_prompt_json: creativePromptJson,
     stream: false,
   }),
 });
@@ -188,7 +219,8 @@ console.log(await res.json());`,
       {
         group: 'pavo',
         id: 'pavo-tasks',
-        method: 'POST / GET / DELETE',
+        navLabel: '异步任务 /tasks',
+        method: 'POST / GET',
         path: '/v1/tasks & /v1/tasks/{task_id}',
         title: '异步任务提交、轮询与取消（长视频推荐）',
         desc: '立即提交任务并返回 task_id，客户端通过 GET /v1/tasks/{task_id} 轮询进度，彻底规避网关或客户端 HTTP 长连接超时；支持 DELETE /v1/tasks/{task_id} 取消任务。',
@@ -198,6 +230,7 @@ console.log(await res.json());`,
           ['mode', 'string', '否', '"omni_to_video"', '视频模式：omni_to_video / frames_to_video'],
           ['ratio / resolution / duration / sound', 'mixed', '否', '-', '同 /v1/images/generate 与 /v1/videos/generate'],
           ['images / audios', 'array', '否', 'null', '参考媒体 URL、data:base64 或 upload 返回对象'],
+          ['creative_prompt_json', 'string', '否', 'null', '仅 omni_to_video 有效，手动覆盖多模态编排块 JSON 字符串'],
         ],
         responseExample: JSON.stringify(
           {
@@ -281,12 +314,13 @@ while (true) {
       {
         group: 'pavo',
         id: 'pavo-files-upload',
+        navLabel: '媒体文件上传',
         method: 'POST',
         path: '/v1/files/upload',
         title: '媒体文件上传接口',
         desc: '通过 multipart/form-data 上传本地图片或音频到 Pavo 存储，返回可直接复用于 images/audios 参数的 { url, meta_data }。',
         params: [
-          ['file', 'file (FormData)', '是', '-', '二进制图片或音频文件'],
+          ['file', 'file (FormData)', '是', '-', '二进制图片或音频文件（如 jpg/png/webp/mp3/wav）'],
           ['account_id', 'integer (Form)', '否', 'null', '可选指定用于上传的账号 ID'],
         ],
         responseExample: JSON.stringify(
@@ -328,6 +362,7 @@ console.log(await res.json());`,
       {
         group: 'openai',
         id: 'openai-models',
+        navLabel: '模型列表 /models',
         method: 'GET',
         path: '/v1/models',
         title: 'OpenAI 兼容模型列表',
@@ -359,6 +394,7 @@ console.log(await res.json());`,
       {
         group: 'openai',
         id: 'openai-chat',
+        navLabel: 'Chat Completions',
         method: 'POST',
         path: '/v1/chat/completions',
         title: 'OpenAI Chat Completions 兼容接口',
@@ -367,7 +403,7 @@ console.log(await res.json());`,
           ['model', 'string', '否', '"agnes-image"', '模型名：agnes-image（生图）或 agnes-video-new-flash（视频）'],
           ['messages', 'array', '是', '-', '消息数组，支持 string 或 [{type:"text"}, {type:"image_url"}] 多模态结构'],
           ['stream', 'boolean', '否', 'false', '是否以 OpenAI chunk SSE 流返回'],
-          ['ratio / resolution / duration / mode / sound', 'mixed', '否', '-', '透传给 Pavo 的扩展生成参数'],
+          ['ratio / resolution / duration / mode / sound / audios', 'mixed', '否', '-', '透传给 Pavo 的扩展生成参数'],
         ],
         responseExample: JSON.stringify(
           {
@@ -425,6 +461,7 @@ console.log(await res.json());`,
       {
         group: 'openai',
         id: 'openai-images',
+        navLabel: 'Images Generations',
         method: 'POST',
         path: '/v1/images/generations',
         title: 'OpenAI Images 兼容接口',
@@ -491,6 +528,105 @@ console.log(await res.json());`,
     ];
   }
 
+  function getMediaAndCreativeSamples() {
+    const mediaFormatJson = JSON.stringify(
+      {
+        images: [
+          'https://example.com/ref-1.jpg',
+          'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAA...',
+          {
+            url: 'https://cos-aigc-default.agnes-ai.space/.../ref.jpg',
+            meta_data: {
+              original_filename: 'ref.jpg',
+              content_type: 'image/jpeg',
+              purpose: 'chat_attachment',
+            },
+          },
+        ],
+        audios: [
+          'https://example.com/bgm.mp3',
+          'data:audio/mpeg;base64,//uQxAAA...',
+          {
+            url: 'https://cos-aigc-default.agnes-ai.space/.../bgm.mp3',
+            meta_data: {
+              original_filename: 'bgm.mp3',
+              content_type: 'audio/mpeg',
+              purpose: 'chat_attachment',
+            },
+          },
+        ],
+      },
+      null,
+      2
+    );
+
+    const creativePromptBlocks = [
+      { type: 'image', url: 'https://cos-aigc-default.agnes-ai.space/.../cat.jpg', source_index: 1 },
+      { type: 'image', url: 'https://cos-aigc-default.agnes-ai.space/.../stage.jpg', source_index: 2 },
+      { type: 'text', content: '参考图1中的橘猫站在参考图2的舞台上，配合背景音乐节拍起舞' },
+      { type: 'audio', url: 'https://cos-aigc-default.agnes-ai.space/.../bgm.mp3' },
+    ];
+
+    const creativeRequestJson = JSON.stringify(
+      {
+        prompt: '参考图1中的橘猫站在参考图2的舞台上，配合背景音乐节拍起舞',
+        mode: 'omni_to_video',
+        duration: 5,
+        ratio: '9:16',
+        resolution: 'hd',
+        sound: true,
+        images: [
+          'https://example.com/cat.jpg',
+          'https://example.com/stage.jpg',
+        ],
+        audios: ['https://example.com/bgm.mp3'],
+        creative_prompt_json: JSON.stringify(creativePromptBlocks),
+      },
+      null,
+      2
+    );
+
+    return {
+      mediaFormatJson,
+      creativeBlocksPretty: JSON.stringify(creativePromptBlocks, null, 2),
+      creativeRequestJson,
+    };
+  }
+
+  function getNavGroups(pavoEndpoints, openaiEndpoints) {
+    return [
+      {
+        title: '快速开始与规范',
+        items: [
+          { id: 'doc-sec-connect', label: '接入信息' },
+          { id: 'doc-sec-concurrency', label: '并发与长连接' },
+          { id: 'doc-sec-models', label: '模型与参数表' },
+          { id: 'doc-sec-media-format', label: '参考媒体与编排格式' },
+        ],
+      },
+      {
+        title: 'Pavo 原生 API',
+        items: pavoEndpoints.map((ep) => ({
+          id: `doc-${ep.id}`,
+          label: ep.navLabel,
+          method: ep.method === 'POST / GET' ? 'REST' : ep.method,
+        })),
+      },
+      {
+        title: 'OpenAI 兼容 API',
+        items: openaiEndpoints.map((ep) => ({
+          id: `doc-${ep.id}`,
+          label: ep.navLabel,
+          method: ep.method,
+        })),
+      },
+      {
+        title: '参考附录',
+        items: [{ id: 'doc-sec-errors', label: '错误码说明' }],
+      },
+    ];
+  }
+
   async function loadSettings() {
     try {
       const s = await request('/api/admin/settings');
@@ -524,7 +660,7 @@ console.log(await res.json());`,
       : '<tr><td colspan="5" class="text-muted">无请求体参数</td></tr>';
 
     return `
-      <article class="card" id="doc-${ep.id}" style="margin-bottom: 16px;">
+      <article class="card docs-section" id="doc-${ep.id}" style="margin-bottom: 16px;">
         <div class="card-header">
           <div>
             <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
@@ -580,6 +716,33 @@ console.log(await res.json());`,
     `;
   }
 
+  function updateActiveNavInDom(targetId) {
+    if (!containerEl || !targetId) return;
+    activeNavId = targetId;
+    containerEl.querySelectorAll('.docs-nav-item[data-target]').forEach((btn) => {
+      btn.classList.toggle('active', btn.getAttribute('data-target') === targetId);
+    });
+  }
+
+  function syncActiveNavOnScroll() {
+    if (!containerEl || Date.now() < programmaticScrollUntil) return;
+    const sections = Array.from(containerEl.querySelectorAll('.docs-section[id]'));
+    if (!sections.length) return;
+    const threshold = 140;
+    let current = sections[0].id;
+    for (const sec of sections) {
+      const rect = sec.getBoundingClientRect();
+      if (rect.top <= threshold) {
+        current = sec.id;
+      } else {
+        break;
+      }
+    }
+    if (current !== activeNavId) {
+      updateActiveNavInDom(current);
+    }
+  }
+
   function renderView() {
     if (!containerEl) return;
 
@@ -588,226 +751,365 @@ console.log(await res.json());`,
     const endpoints = getEndpoints(baseUrl, apiKey);
     const pavoEndpoints = endpoints.filter((e) => e.group === 'pavo');
     const openaiEndpoints = endpoints.filter((e) => e.group === 'openai');
+    const navGroups = getNavGroups(pavoEndpoints, openaiEndpoints);
+    const samples = getMediaAndCreativeSamples();
 
     containerEl.innerHTML = `
-      <!-- 1. 接入信息 -->
-      <section class="card" style="margin-bottom: 20px;">
-        <div class="card-header">
-          <div>
-            <h3 class="card-title">接入信息</h3>
-            <p class="card-desc">以下 Base URL 与 API Key 已自动同步当前站点配置，可直接复制至第三方客户端或代码中使用</p>
-          </div>
-        </div>
-        <div class="card-body">
-          <div class="cards-grid-2">
-            <div class="form-group">
-              <label class="form-label">API Base URL（原生接口根地址）</label>
-              <div class="input-with-action">
-                <input type="text" class="form-control mono" value="${escapeHtml(baseUrl)}" readonly />
-                <button type="button" class="btn btn-secondary btn-sm" id="docs-copy-origin">复制</button>
+      <div class="docs-layout">
+        <!-- 左侧目录菜单 -->
+        <aside class="docs-sidebar" aria-label="API 接口目录">
+          ${navGroups
+            .map(
+              (grp) => `
+              <div class="docs-nav-group">
+                <div class="docs-nav-title">${escapeHtml(grp.title)}</div>
+                ${grp.items
+                  .map(
+                    (item) => `
+                    <button
+                      type="button"
+                      class="docs-nav-item ${activeNavId === item.id ? 'active' : ''}"
+                      data-target="${escapeHtml(item.id)}"
+                    >
+                      <span class="docs-nav-label">${escapeHtml(item.label)}</span>
+                      ${item.method ? `<span class="docs-nav-method">${escapeHtml(item.method)}</span>` : ''}
+                    </button>
+                  `
+                  )
+                  .join('')}
               </div>
-              <div class="form-hint">OpenAI SDK 请填写 <code class="mono">${escapeHtml(v1BaseUrl)}</code> <button type="button" class="btn btn-ghost btn-xs" id="docs-copy-v1">复制 /v1</button></div>
-            </div>
-            <div class="form-group">
-              <label class="form-label">当前 API Key</label>
-              <div class="input-with-action">
-                <input
-                  id="docs-apikey-input"
-                  type="text"
-                  class="form-control mono"
-                  value="${escapeHtml(apiKeyVisible ? (apiKey || '未加载') : maskApiKey(apiKey))}"
-                  readonly
-                />
-                <button type="button" class="btn btn-secondary btn-sm" id="docs-toggle-key" title="显示或隐藏 API Key">
-                  ${apiKeyVisible ? '隐藏' : '👁 显示'}
-                </button>
-                <button type="button" class="btn btn-primary btn-sm" id="docs-copy-key">一键复制</button>
-              </div>
-              <div class="form-hint">
-                鉴权请求头支持：<code class="mono">Authorization: Bearer &lt;API_KEY&gt;</code> 或 <code class="mono">X-API-Key: &lt;API_KEY&gt;</code>
+            `
+            )
+            .join('')}
+        </aside>
+
+        <!-- 右侧文档正文 -->
+        <div class="docs-main">
+          <!-- 1. 接入信息 -->
+          <section class="card docs-section" id="doc-sec-connect" style="margin-bottom: 20px;">
+            <div class="card-header">
+              <div>
+                <h3 class="card-title">接入信息</h3>
+                <p class="card-desc">以下 Base URL 与 API Key 已自动同步当前站点配置，可直接复制至第三方客户端或代码中使用</p>
               </div>
             </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- 2. 并发与 Docker 长连接说明 -->
-      <section class="card" style="margin-bottom: 20px;">
-        <div class="card-header">
-          <div>
-            <h3 class="card-title">并发与 Docker 长连接说明</h3>
-            <p class="card-desc">高并发排队机制、反向代理防断流保活与长视频最佳实践</p>
-          </div>
-        </div>
-        <div class="card-body">
-          <div class="cards-grid-2">
-            <div class="alert-box alert-info-box" style="margin-bottom: 0;">
-              <strong>单账号并发 3 与 FIFO 自动排队：</strong>
-              <ul style="margin: 6px 0 0 18px; padding: 0; line-height: 1.7;">
-                <li>每个 Pavo 账号默认并发上限为 <strong>3</strong>（可在「Token 管理」中为单账号覆盖，总槽位为所有已启用且未过期账号之和）。</li>
-                <li>并发占满时，超额请求自动进入 <strong>FIFO 队列</strong>等待槽位释放，不会直接拒单；若多账号启用，失败时自动切换账号重试并记录 <code class="mono">token_failovers</code>。</li>
-              </ul>
+            <div class="card-body">
+              <div class="cards-grid-2">
+                <div class="form-group">
+                  <label class="form-label">API Base URL（原生接口根地址）</label>
+                  <div class="input-with-action">
+                    <input type="text" class="form-control mono" value="${escapeHtml(baseUrl)}" readonly />
+                    <button type="button" class="btn btn-secondary btn-sm" id="docs-copy-origin">复制</button>
+                  </div>
+                  <div class="form-hint">OpenAI SDK 请填写 <code class="mono">${escapeHtml(v1BaseUrl)}</code> <button type="button" class="btn btn-ghost btn-xs" id="docs-copy-v1">复制 /v1</button></div>
+                </div>
+                <div class="form-group">
+                  <label class="form-label">当前 API Key</label>
+                  <div class="input-with-action">
+                    <input
+                      id="docs-apikey-input"
+                      type="text"
+                      class="form-control mono"
+                      value="${escapeHtml(apiKeyVisible ? (apiKey || '未加载') : maskApiKey(apiKey))}"
+                      readonly
+                    />
+                    <button type="button" class="btn btn-secondary btn-sm" id="docs-toggle-key" title="显示或隐藏 API Key">
+                      ${apiKeyVisible ? '隐藏' : '👁 显示'}
+                    </button>
+                    <button type="button" class="btn btn-primary btn-sm" id="docs-copy-key">一键复制</button>
+                  </div>
+                  <div class="form-hint">
+                    鉴权请求头支持：<code class="mono">Authorization: Bearer &lt;API_KEY&gt;</code> 或 <code class="mono">X-API-Key: &lt;API_KEY&gt;</code>
+                  </div>
+                </div>
+              </div>
             </div>
-            <div class="alert-box alert-warning-box" style="margin-bottom: 0;">
-              <strong>SSE 心跳保活 (: ping) 与异步 /v1/tasks 推荐：</strong>
-              <ul style="margin: 6px 0 0 18px; padding: 0; line-height: 1.7;">
-                <li>所有流式接口均附带 <code class="mono">X-Accel-Buffering: no</code> 响应头，并在排队与生成空闲期每隔 15s 发送 <code class="mono">: ping</code> 注释帧防止 Docker/Nginx/CDN 断流。</li>
-                <li>生成时长视频（如 10s 视频耗时 1~5 分钟）建议优先使用异步接口 <code class="mono">POST /v1/tasks</code> + 轮询 <code class="mono">GET /v1/tasks/{task_id}</code>。</li>
-              </ul>
+          </section>
+
+          <!-- 2. 并发与 Docker 长连接说明 -->
+          <section class="card docs-section" id="doc-sec-concurrency" style="margin-bottom: 20px;">
+            <div class="card-header">
+              <div>
+                <h3 class="card-title">并发与 Docker 长连接说明</h3>
+                <p class="card-desc">高并发排队机制、反向代理防断流保活与长视频最佳实践</p>
+              </div>
+            </div>
+            <div class="card-body">
+              <div class="cards-grid-2">
+                <div class="alert-box alert-info-box" style="margin-bottom: 0;">
+                  <strong>单账号并发 3 与 FIFO 自动排队：</strong>
+                  <ul style="margin: 6px 0 0 18px; padding: 0; line-height: 1.7;">
+                    <li>每个 Pavo 账号默认并发上限为 <strong>3</strong>（可在「Token 管理」中为单账号覆盖，总槽位为所有已启用且未过期账号之和）。</li>
+                    <li>并发占满时，超额请求自动进入 <strong>FIFO 队列</strong>等待槽位释放，不会直接拒单；若多账号启用，失败时自动切换账号重试并记录 <code class="mono">token_failovers</code>。</li>
+                  </ul>
+                </div>
+                <div class="alert-box alert-warning-box" style="margin-bottom: 0;">
+                  <strong>SSE 心跳保活 (: ping) 与异步 /v1/tasks 推荐：</strong>
+                  <ul style="margin: 6px 0 0 18px; padding: 0; line-height: 1.7;">
+                    <li>所有流式接口均附带 <code class="mono">X-Accel-Buffering: no</code> 响应头，并在排队与生成空闲期每隔 15s 发送 <code class="mono">: ping</code> 注释帧防止 Docker/Nginx/CDN 断流。</li>
+                    <li>生成时长视频（如 10s 视频耗时 1~5 分钟）建议优先使用异步接口 <code class="mono">POST /v1/tasks</code> + 轮询 <code class="mono">GET /v1/tasks/{task_id}</code>。</li>
+                  </ul>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- 3. 模型与参数速查表 -->
+          <section class="card docs-section" id="doc-sec-models" style="margin-bottom: 20px;">
+            <div class="card-header">
+              <div>
+                <h3 class="card-title">模型与参数速查表</h3>
+                <p class="card-desc">支持模型与核心生成参数取值约定</p>
+              </div>
+            </div>
+            <div class="card-body" style="padding: 0;">
+              <div class="table-wrap" style="border: none; box-shadow: none;">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>项目 / 参数</th>
+                      <th>可选值</th>
+                      <th>适用范围</th>
+                      <th>说明</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td class="mono cell-primary">agnes-image</td>
+                      <td class="mono">-</td>
+                      <td>生图 / Chat / Images</td>
+                      <td>Pavo 图像生成模型，支持文生图与参考图编辑（传入 images）</td>
+                    </tr>
+                    <tr>
+                      <td class="mono cell-primary">agnes-video-new-flash</td>
+                      <td class="mono">-</td>
+                      <td>视频 / Chat</td>
+                      <td>Pavo 视频生成模型，支持文生、全能参考与首尾帧视频</td>
+                    </tr>
+                    <tr>
+                      <td class="mono cell-primary">mode</td>
+                      <td class="mono">omni_to_video / frames_to_video</td>
+                      <td>视频生成</td>
+                      <td><code class="mono">omni_to_video</code> 为文生/全能参考视频；<code class="mono">frames_to_video</code> 为首尾帧视频（需传 images）</td>
+                    </tr>
+                    <tr>
+                      <td class="mono cell-primary">ratio</td>
+                      <td class="mono">auto, 9:16, 2:3, 3:4, 1:1, 4:3, 3:2, 16:9, 21:9</td>
+                      <td>生图 & 视频</td>
+                      <td>画幅宽高比，生图默认 <code class="mono">9:16</code>，视频默认 <code class="mono">auto</code></td>
+                    </tr>
+                    <tr>
+                      <td class="mono cell-primary">resolution</td>
+                      <td class="mono">sd (1K) / hd (2K) / uhd (4K)</td>
+                      <td>生图 & 视频</td>
+                      <td>生成清晰度等级，默认 <code class="mono">hd</code></td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+
+          <!-- 4. 参考图片/音频格式与 creative_prompt_json 规范 -->
+          <section class="card docs-section" id="doc-sec-media-format" style="margin-bottom: 20px;">
+            <div class="card-header">
+              <div>
+                <h3 class="card-title">参考图片 / 音频格式与 creative_prompt_json 规范</h3>
+                <p class="card-desc">清晰约定 <code class="mono">images</code>、<code class="mono">audios</code> 的 3 种传参方式及 <code class="mono">omni_to_video</code> 多模态编排结构</p>
+              </div>
+            </div>
+            <div class="card-body">
+              <div class="form-group">
+                <div class="form-label">一、<code class="mono">images</code> 与 <code class="mono">audios</code> 支持的 3 种传参格式（数组内可混用）</div>
+                <div class="table-wrap" style="box-shadow: none; margin-bottom: 12px;">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th>格式类型</th>
+                        <th>示例值</th>
+                        <th>网关处理逻辑</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr>
+                        <td><strong>1. 公网 URL 字符串</strong></td>
+                        <td class="mono">"https://example.com/a.jpg"</td>
+                        <td>网关自动下载二进制并完成 Pavo 三步上传（presigned-url → PUT → inspect）</td>
+                      </tr>
+                      <tr>
+                        <td><strong>2. Data URI Base64</strong></td>
+                        <td class="mono">"data:image/png;base64,..."</td>
+                        <td>网关解码 Base64 后自动上传（音频支持 <code class="mono">data:audio/mpeg;base64,...</code>）</td>
+                      </tr>
+                      <tr>
+                        <td><strong>3. 已上传媒体对象</strong></td>
+                        <td class="mono">{"url": "...", "meta_data": {...}}</td>
+                        <td>先调用 <code class="mono">POST /v1/files/upload</code> 获取，后续生成请求直接透传，<strong>最快且免重复上传</strong></td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+
+                <div class="code-block">
+                  <div class="code-header">
+                    <span class="mono" style="font-size: 12px; color: var(--text-muted);">images / audios 传参 JSON 示例</span>
+                    <button type="button" class="btn btn-secondary btn-xs" id="docs-copy-media-json">复制示例</button>
+                  </div>
+                  <pre class="code-pre" id="docs-media-json-pre">${escapeHtml(samples.mediaFormatJson)}</pre>
+                </div>
+              </div>
+
+              <div class="form-group">
+                <div class="form-label">二、不同模式下的媒体约束</div>
+                <div class="alert-box alert-info-box" style="margin-bottom: 0;">
+                  <ul style="margin: 0 0 0 18px; padding: 0; line-height: 1.7;">
+                    <li><code class="mono">generate_image</code>：可选传入 <code class="mono">images</code> 作为参考图/垫图；忽略 <code class="mono">audios</code>。</li>
+                    <li><code class="mono">frames_to_video</code>（首尾帧）：<strong>必填</strong> <code class="mono">images</code>（第 1 项为<strong>首帧</strong>，第 2 项为<strong>尾帧</strong>，支持只传首帧）；<strong>不传</strong> <code class="mono">audios</code> 与 <code class="mono">creative_prompt_json</code>。</li>
+                    <li><code class="mono">omni_to_video</code>（文生/全能参考）：可选同时传入 <code class="mono">images</code> 与 <code class="mono">audios</code>，并支持 <code class="mono">creative_prompt_json</code>。</li>
+                  </ul>
+                </div>
+              </div>
+
+              <div class="form-group" style="margin-bottom: 0;">
+                <div class="form-label">三、<code class="mono">creative_prompt_json</code> 结构规范（仅 <code class="mono">omni_to_video</code> 有效）</div>
+                <p class="form-hint" style="margin-top: 0; margin-bottom: 10px;">
+                  <strong>默认行为（推荐大多数场景留空）：</strong>如果不传 <code class="mono">creative_prompt_json</code>，网关会自动按
+                  <code class="mono">[所有图片(source_index 从 1 递增) + 文本块 + 所有音频]</code>
+                  组装后再发给上游；只有在需要自定义图文穿插顺序（或直接引用已完成上传的 COS URL）时才需要手动传入。
+                </p>
+                <div class="cards-grid-2">
+                  <div class="code-block">
+                    <div class="code-header">
+                      <span class="mono" style="font-size: 12px; color: var(--text-muted);">反序列化后的块数组结构</span>
+                      <button type="button" class="btn btn-secondary btn-xs" id="docs-copy-cp-blocks">复制结构</button>
+                    </div>
+                    <pre class="code-pre" id="docs-cp-blocks-pre">${escapeHtml(samples.creativeBlocksPretty)}</pre>
+                  </div>
+                  <div class="code-block">
+                    <div class="code-header">
+                      <span class="mono" style="font-size: 12px; color: var(--text-muted);">实际请求体传参（JSON 字符串）</span>
+                      <button type="button" class="btn btn-secondary btn-xs" id="docs-copy-cp-req">复制请求体</button>
+                    </div>
+                    <pre class="code-pre" id="docs-cp-req-pre">${escapeHtml(samples.creativeRequestJson)}</pre>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- 5. 接口文档：Pavo 原生 API -->
+          <div class="toolbar" style="margin-top: 24px;">
+            <div class="toolbar-left">
+              <h2 class="section-title">Pavo 原生 API</h2>
             </div>
           </div>
-        </div>
-      </section>
+          ${pavoEndpoints.map(renderEndpointCard).join('')}
 
-      <!-- 3. 模型与参数速查表 -->
-      <section class="card" style="margin-bottom: 20px;">
-        <div class="card-header">
-          <div>
-            <h3 class="card-title">模型与参数速查表</h3>
-            <p class="card-desc">支持模型与核心生成参数取值约定</p>
+          <!-- 6. 接口文档：OpenAI 兼容 API -->
+          <div class="toolbar" style="margin-top: 24px;">
+            <div class="toolbar-left">
+              <h2 class="section-title">OpenAI 兼容 API</h2>
+            </div>
           </div>
-        </div>
-        <div class="card-body" style="padding: 0;">
-          <div class="table-wrap" style="border: none; box-shadow: none;">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>项目 / 参数</th>
-                  <th>可选值</th>
-                  <th>适用范围</th>
-                  <th>说明</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td class="mono cell-primary">agnes-image</td>
-                  <td class="mono">-</td>
-                  <td>生图 / Chat / Images</td>
-                  <td>Pavo 图像生成模型，支持文生图与参考图编辑（传入 images）</td>
-                </tr>
-                <tr>
-                  <td class="mono cell-primary">agnes-video-new-flash</td>
-                  <td class="mono">-</td>
-                  <td>视频 / Chat</td>
-                  <td>Pavo 视频生成模型，支持文生、全能参考与首尾帧视频</td>
-                </tr>
-                <tr>
-                  <td class="mono cell-primary">mode</td>
-                  <td class="mono">omni_to_video / frames_to_video</td>
-                  <td>视频生成</td>
-                  <td><code class="mono">omni_to_video</code> 为文生/全能参考视频；<code class="mono">frames_to_video</code> 为首尾帧视频（需传 images）</td>
-                </tr>
-                <tr>
-                  <td class="mono cell-primary">ratio</td>
-                  <td class="mono">auto, 9:16, 2:3, 3:4, 1:1, 4:3, 3:2, 16:9, 21:9</td>
-                  <td>生图 & 视频</td>
-                  <td>画幅宽高比，生图默认 <code class="mono">9:16</code>，视频默认 <code class="mono">auto</code></td>
-                </tr>
-                <tr>
-                  <td class="mono cell-primary">resolution</td>
-                  <td class="mono">sd (1K) / hd (2K) / uhd (4K)</td>
-                  <td>生图 & 视频</td>
-                  <td>生成清晰度等级，默认 <code class="mono">hd</code></td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </section>
+          ${openaiEndpoints.map(renderEndpointCard).join('')}
 
-      <!-- 4. 接口文档：Pavo 原生 API -->
-      <div class="toolbar" style="margin-top: 24px;">
-        <div class="toolbar-left">
-          <h2 class="section-title">Pavo 原生 API</h2>
+          <!-- 7. 错误码说明 -->
+          <section class="card docs-section" id="doc-sec-errors" style="margin-top: 24px;">
+            <div class="card-header">
+              <div>
+                <h3 class="card-title">错误码说明</h3>
+                <p class="card-desc">常见 HTTP 状态码与排查处理建议</p>
+              </div>
+            </div>
+            <div class="card-body" style="padding: 0;">
+              <div class="table-wrap" style="border: none; box-shadow: none;">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>HTTP 状态码</th>
+                      <th>含义</th>
+                      <th>常见原因与处理建议</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td class="mono text-green">200</td>
+                      <td>请求成功</td>
+                      <td>任务执行成功或流式连接建立成功</td>
+                    </tr>
+                    <tr>
+                      <td class="mono text-orange">400</td>
+                      <td>请求参数错误</td>
+                      <td>如 <code class="mono">frames_to_video</code> 未传 images、提示词为空或媒体格式无效</td>
+                    </tr>
+                    <tr>
+                      <td class="mono text-orange">401</td>
+                      <td>未授权 / 鉴权失败</td>
+                      <td>API Key 缺失或错误，请检查 Authorization / X-API-Key 请求头</td>
+                    </tr>
+                    <tr>
+                      <td class="mono text-orange">404</td>
+                      <td>资源不存在</td>
+                      <td>查询或取消的 <code class="mono">task_id</code> 不存在或已被清理</td>
+                    </tr>
+                    <tr>
+                      <td class="mono text-orange">422</td>
+                      <td>参数格式校验失败</td>
+                      <td>请求体 JSON 字段类型或取值范围不符合接口要求（如 duration 超出 1~60）</td>
+                    </tr>
+                    <tr>
+                      <td class="mono text-muted">499</td>
+                      <td>任务已取消</td>
+                      <td>客户端主动断开或管理员通过后台/接口取消了排队或执行中的任务</td>
+                    </tr>
+                    <tr>
+                      <td class="mono text-red">502</td>
+                      <td>上游接口异常</td>
+                      <td>上游 Pavo 返回错误、Token 失效或网络流传输中断（已尝试自动故障切换）</td>
+                    </tr>
+                    <tr>
+                      <td class="mono text-red">503</td>
+                      <td>无可用账号</td>
+                      <td>账号池为空、所有账号已过期或因连续报错被自动封禁，请在「Token 管理」处理</td>
+                    </tr>
+                    <tr>
+                      <td class="mono text-red">504</td>
+                      <td>执行或排队超时</td>
+                      <td>超过系统配置的排队等待超时或图片/视频生成超时，可在「系统配置」调大阈值</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </section>
         </div>
       </div>
-      ${pavoEndpoints.map(renderEndpointCard).join('')}
-
-      <!-- 5. 接口文档：OpenAI 兼容 API -->
-      <div class="toolbar" style="margin-top: 24px;">
-        <div class="toolbar-left">
-          <h2 class="section-title">OpenAI 兼容 API</h2>
-        </div>
-      </div>
-      ${openaiEndpoints.map(renderEndpointCard).join('')}
-
-      <!-- 6. 错误码说明 -->
-      <section class="card" style="margin-top: 24px;">
-        <div class="card-header">
-          <div>
-            <h3 class="card-title">错误码说明</h3>
-            <p class="card-desc">常见 HTTP 状态码与排查处理建议</p>
-          </div>
-        </div>
-        <div class="card-body" style="padding: 0;">
-          <div class="table-wrap" style="border: none; box-shadow: none;">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>HTTP 状态码</th>
-                  <th>含义</th>
-                  <th>常见原因与处理建议</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td class="mono text-green">200</td>
-                  <td>请求成功</td>
-                  <td>任务执行成功或流式连接建立成功</td>
-                </tr>
-                <tr>
-                  <td class="mono text-orange">400</td>
-                  <td>请求参数错误</td>
-                  <td>如 <code class="mono">frames_to_video</code> 未传 images、提示词为空或媒体格式无效</td>
-                </tr>
-                <tr>
-                  <td class="mono text-orange">401</td>
-                  <td>未授权 / 鉴权失败</td>
-                  <td>API Key 缺失或错误，请检查 Authorization / X-API-Key 请求头</td>
-                </tr>
-                <tr>
-                  <td class="mono text-orange">404</td>
-                  <td>资源不存在</td>
-                  <td>查询或取消的 <code class="mono">task_id</code> 不存在或已被清理</td>
-                </tr>
-                <tr>
-                  <td class="mono text-orange">422</td>
-                  <td>参数格式校验失败</td>
-                  <td>请求体 JSON 字段类型或取值范围不符合接口要求（如 duration 超出 1~60）</td>
-                </tr>
-                <tr>
-                  <td class="mono text-muted">499</td>
-                  <td>任务已取消</td>
-                  <td>客户端主动断开或管理员通过后台/接口取消了排队或执行中的任务</td>
-                </tr>
-                <tr>
-                  <td class="mono text-red">502</td>
-                  <td>上游接口异常</td>
-                  <td>上游 Pavo 返回错误、Token 失效或网络流传输中断（已尝试自动故障切换）</td>
-                </tr>
-                <tr>
-                  <td class="mono text-red">503</td>
-                  <td>无可用账号</td>
-                  <td>账号池为空、所有账号已过期或因连续报错被自动封禁，请在「Token 管理」处理</td>
-                </tr>
-                <tr>
-                  <td class="mono text-red">504</td>
-                  <td>执行或排队超时</td>
-                  <td>超过系统配置的排队等待超时或图片/视频生成超时，可在「系统配置」调大阈值</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </section>
     `;
 
-    bindEvents(endpoints);
+    bindEvents(endpoints, samples);
   }
 
-  function bindEvents(endpoints) {
+  function bindEvents(endpoints, samples) {
     if (!containerEl) return;
     const baseUrl = getBaseUrl();
+
+    containerEl.querySelectorAll('.docs-nav-item[data-target]').forEach((navBtn) => {
+      navBtn.addEventListener('click', () => {
+        const targetId = navBtn.getAttribute('data-target');
+        const targetEl = targetId ? containerEl.querySelector(`#${targetId}`) : null;
+        if (targetEl) {
+          programmaticScrollUntil = Date.now() + 800;
+          updateActiveNavInDom(targetId);
+          targetEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      });
+    });
+
+    if (scrollHandler) {
+      window.removeEventListener('scroll', scrollHandler);
+    }
+    scrollHandler = () => syncActiveNavOnScroll();
+    window.addEventListener('scroll', scrollHandler, { passive: true });
 
     containerEl.querySelector('#docs-copy-origin')?.addEventListener('click', () => {
       copyText(baseUrl, 'Base URL 已复制');
@@ -831,6 +1133,18 @@ console.log(await res.json());`,
         return;
       }
       copyText(apiKey, 'API Key 已复制');
+    });
+
+    containerEl.querySelector('#docs-copy-media-json')?.addEventListener('click', () => {
+      copyText(samples.mediaFormatJson, 'images / audios 示例已复制');
+    });
+
+    containerEl.querySelector('#docs-copy-cp-blocks')?.addEventListener('click', () => {
+      copyText(samples.creativeBlocksPretty, 'creative_prompt_json 结构已复制');
+    });
+
+    containerEl.querySelector('#docs-copy-cp-req')?.addEventListener('click', () => {
+      copyText(samples.creativeRequestJson, '完整请求体示例已复制');
     });
 
     containerEl.querySelectorAll('.code-tab[data-ep][data-lang]').forEach((tabBtn) => {
@@ -872,6 +1186,10 @@ console.log(await res.json());`,
       loadSettings();
     },
     unmount() {
+      if (scrollHandler) {
+        window.removeEventListener('scroll', scrollHandler);
+        scrollHandler = null;
+      }
       containerEl = null;
     },
   };
