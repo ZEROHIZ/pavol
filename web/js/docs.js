@@ -125,8 +125,8 @@ console.log(await res.json());`,
           ['duration', 'integer', '否', '4', '视频时长（秒，1~60，常用 4 / 5 / 10）'],
           ['resolution', 'string', '否', '"hd"', '分辨率：sd / hd / uhd'],
           ['sound', 'boolean', '否', 'true', '是否生成伴随音频'],
-          ['images', 'array', '条件必填', 'null', 'frames_to_video 必填（[首帧, 尾帧(可选)]）；omni_to_video 可选参考图。支持 URL、data:base64 或 {url, meta_data}'],
-          ['audios', 'array', '否', 'null', '仅 omni_to_video 支持的参考音频列表，支持 URL、data:audio/...;base64 或 /v1/files/upload 返回对象'],
+          ['images', 'array', '条件必填', 'null', 'frames_to_video 必填（[首帧, 尾帧(可选)]）；omni_to_video 可选参考图（最多 5 张）。支持 URL、data:base64 或 {url, meta_data}'],
+          ['audios', 'array', '否', 'null', '仅 omni_to_video 支持：最多 3 段，每段最短 2 秒，总时长最长 12 秒（多段合计不超过 12 秒）；支持 URL、data:audio/...;base64 或 /v1/files/upload 返回对象'],
           ['creative_prompt_json', 'string', '否', 'null', '仅 omni_to_video 有效：JSON 块数组字符串（见上方规范）。留空时后端自动按 [images(source_index=1..N), text, audios] 组装'],
           ['stream', 'boolean', '否', 'false', '是否返回 SSE 流（含 `: ping` 心跳保活）'],
         ],
@@ -229,7 +229,7 @@ console.log(await res.json());`,
           ['prompt', 'string', '条件必填', '""', '提示词（image 必填）'],
           ['mode', 'string', '否', '"omni_to_video"', '视频模式：omni_to_video / frames_to_video'],
           ['ratio / resolution / duration / sound', 'mixed', '否', '-', '同 /v1/images/generate 与 /v1/videos/generate'],
-          ['images / audios', 'array', '否', 'null', '参考媒体 URL、data:base64 或 upload 返回对象'],
+          ['images / audios', 'array', '否', 'null', '参考媒体 URL、data:base64 或 upload 返回对象（omni_to_video 参考图最多 5 张；音频最多 3 段、每段最短 2 秒、总时长合计不超过 12 秒）'],
           ['creative_prompt_json', 'string', '否', 'null', '仅 omni_to_video 有效，手动覆盖多模态编排块 JSON 字符串'],
         ],
         responseExample: JSON.stringify(
@@ -965,7 +965,10 @@ console.log(await res.json());`,
                   <ul style="margin: 0 0 0 18px; padding: 0; line-height: 1.7;">
                     <li><code class="mono">generate_image</code>：可选传入 <code class="mono">images</code> 作为参考图/垫图；忽略 <code class="mono">audios</code>。</li>
                     <li><code class="mono">frames_to_video</code>（首尾帧）：<strong>必填</strong> <code class="mono">images</code>（第 1 项为<strong>首帧</strong>，第 2 项为<strong>尾帧</strong>，支持只传首帧）；<strong>不传</strong> <code class="mono">audios</code> 与 <code class="mono">creative_prompt_json</code>。</li>
-                    <li><code class="mono">omni_to_video</code>（文生/全能参考）：可选同时传入 <code class="mono">images</code> 与 <code class="mono">audios</code>，并支持 <code class="mono">creative_prompt_json</code>。</li>
+                    <li>
+                      <code class="mono">omni_to_video</code>（文生/全能参考）：可选同时传入 <code class="mono">images</code> 与 <code class="mono">audios</code>，并支持 <code class="mono">creative_prompt_json</code>。
+                      <strong>全能参考限制：</strong>参考图片<strong>最多 5 张</strong>；参考音频<strong>最多 3 段</strong>，<strong>每段最短 2 秒</strong>，且所有分段<strong>总时长合计最长 12 秒</strong>（不能超过 12 秒）。
+                    </li>
                   </ul>
                 </div>
               </div>
