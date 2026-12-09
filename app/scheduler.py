@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import random
 import time
 import uuid
@@ -25,6 +26,7 @@ from app import db, pavo_client
 from app.pavo_client import PavoUpstreamError
 
 TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
+UPSTREAM_QUEUE_COOLDOWN_SECONDS = max(0.5, float(os.getenv("PAVO_QUEUE_COOLDOWN_SECONDS", "20") or "20"))
 
 
 def _now_iso() -> str:
@@ -154,6 +156,7 @@ class TaskScheduler:
         self._tasks: dict[str, QueueTask] = {}
         self._waiting_queue: deque[str] = deque()
         self._in_flight_by_account: dict[int, int] = {}
+        self._account_cooldown_until: dict[int, float] = {}
         self._conv_locks: dict[int, asyncio.Lock] = {}
         self._rr_cursor: int = 0
         self._condition: asyncio.Condition | None = None
@@ -261,6 +264,7 @@ class TaskScheduler:
         default_conc = max(1, int(db.get_setting("default_account_concurrency", "3") or "3"))
         rotation_mode = db.get_setting("rotation_mode", "least_loaded") or "least_loaded"
 
+        now_mono = time.monotonic()
         if pinned_account_id is not None:
             acc = db.get_account(pinned_account_id)
             if not acc:
@@ -269,6 +273,8 @@ class TaskScheduler:
                 return None, f"指定的账号 {acc['name']} (#{pinned_account_id}) 已禁用"
             if acc["is_expired"]:
                 return None, f"指定的账号 {acc['name']} (#{pinned_account_id}) Token 已过期"
+            if self._account_cooldown_until.get(int(acc["id"]), 0.0) > now_mono:
+                return None, None
             max_conc = self._get_effective_concurrency(acc, default_conc)
             in_flight = self._in_flight_by_account.get(acc["id"], 0)
             if in_flight < max_conc:
@@ -279,13 +285,20 @@ class TaskScheduler:
         if not eligible:
             return None, "没有可用的启用账号，请先在 Token 管理中添加或启用有效 Token"
 
-        # 优先选择本次任务尚未失败过的账号；若全失败过则返回错误
+        # 优先选择本次任务尚未失败过且未处于上游队列冷却期的账号
         candidates_pool = [acc for acc in eligible if acc["id"] not in excluded_ids]
         if not candidates_pool:
             return None, None
 
+        non_cooled = [
+            acc for acc in candidates_pool
+            if self._account_cooldown_until.get(int(acc["id"]), 0.0) <= now_mono
+        ]
+        if not non_cooled:
+            return None, None
+
         available: list[tuple[dict[str, Any], int, int]] = []
-        for acc in candidates_pool:
+        for acc in non_cooled:
             max_conc = self._get_effective_concurrency(acc, default_conc)
             in_flight = self._in_flight_by_account.get(acc["id"], 0)
             if in_flight < max_conc:
@@ -610,6 +623,7 @@ class TaskScheduler:
         failed_account_ids: set[int] = set()
         last_error = ""
         last_status_code = 502
+        last_diagnostic: dict[str, Any] | None = None
 
         try:
             while True:
@@ -657,6 +671,79 @@ class TaskScheduler:
                     last_error = str(exc)
                     last_status_code = exc.status_code if isinstance(exc, PavoUpstreamError) else 500
                     retryable = exc.retryable if isinstance(exc, PavoUpstreamError) else True
+                    is_queue_full = isinstance(exc, PavoUpstreamError) and (
+                        exc.code == "upstream_queue_full" or exc.status_code == 429
+                    )
+
+                    if isinstance(exc, PavoUpstreamError) and exc.details:
+                        last_diagnostic = {
+                            **exc.details,
+                            "error": last_error,
+                            "status_code": last_status_code,
+                            "retries": task.retries,
+                            "token_failovers": task.token_failovers,
+                        }
+                    else:
+                        last_diagnostic = {
+                            "conversation_id": task.conversation_id,
+                            "model": task.model,
+                            "heartbeats": task.heartbeats,
+                            "error": last_error,
+                            "status_code": last_status_code,
+                            "retries": task.retries,
+                            "token_failovers": task.token_failovers,
+                        }
+
+                    if is_queue_full:
+                        # 上游队列已满属于临时限流：进入短暂冷却，不累计连续失败封禁账号
+                        self._account_cooldown_until[acc_id] = time.monotonic() + UPSTREAM_QUEUE_COOLDOWN_SECONDS
+                        db.update_account(acc_id, last_error=last_error[:500])
+
+                        if task.retries < max_retries:
+                            now_mono = time.monotonic()
+                            eligible_accounts = self._get_eligible_accounts()
+                            has_ready_other = (
+                                task.pinned_account_id is None
+                                and any(
+                                    a["id"] != acc_id
+                                    and a["id"] not in failed_account_ids
+                                    and self._account_cooldown_until.get(int(a["id"]), 0.0) <= now_mono
+                                    for a in eligible_accounts
+                                )
+                            )
+                            task.retries += 1
+                            if has_ready_other:
+                                failed_account_ids.add(acc_id)
+                                task.token_failovers += 1
+                                task.conversation_id = ""
+                                task.explicit_conversation_id = ""
+                                task.status = "queued"
+                                task.stage = "retrying"
+                            else:
+                                # 无立即可用的未冷却其他账号：回退到内部队列等待冷却期结束后重试
+                                failed_account_ids.discard(acc_id)
+                                task.status = "queued"
+                                task.stage = "cooldown_wait"
+                            task.publish(
+                                {
+                                    "type": "retry",
+                                    "status": task.status,
+                                    "stage": task.stage,
+                                    "progress": task.progress,
+                                    "retries": task.retries,
+                                    "token_failovers": task.token_failovers,
+                                    "error": last_error,
+                                    "failed_account_id": acc_id,
+                                }
+                            )
+                            continue
+                        raise PavoUpstreamError(
+                            last_error,
+                            status_code=last_status_code,
+                            retryable=False,
+                            code="upstream_queue_full",
+                            details=last_diagnostic,
+                        )
 
                     db.record_account_error(acc_id, last_error, error_ban_threshold)
                     failed_account_ids.add(acc_id)
@@ -678,6 +765,8 @@ class TaskScheduler:
                         task.token_failovers += 1
                         task.conversation_id = ""
                         task.explicit_conversation_id = ""
+                        task.status = "queued"
+                        task.stage = "retrying"
                         task.publish(
                             {
                                 "type": "retry",
@@ -698,6 +787,8 @@ class TaskScheduler:
                             failed_account_ids.discard(acc_id)
                             task.retries += 1
                             task.conversation_id = ""
+                            task.status = "queued"
+                            task.stage = "retrying"
                             task.publish(
                                 {
                                     "type": "retry",
@@ -711,7 +802,12 @@ class TaskScheduler:
                             )
                             continue
 
-                    raise PavoUpstreamError(last_error, status_code=last_status_code, retryable=False)
+                    raise PavoUpstreamError(
+                        last_error,
+                        status_code=last_status_code,
+                        retryable=False,
+                        details=last_diagnostic,
+                    )
                 finally:
                     await self._release_slot(acc_id)
 
@@ -737,6 +833,18 @@ class TaskScheduler:
             self._remove_from_waiting(task.task_id)
             err_msg = str(exc) or last_error or "任务执行失败"
             status_code = exc.status_code if isinstance(exc, PavoUpstreamError) else last_status_code
+            if isinstance(exc, PavoUpstreamError) and exc.details:
+                task.result = exc.details
+            elif last_diagnostic is not None:
+                task.result = last_diagnostic
+            else:
+                task.result = {
+                    "conversation_id": task.conversation_id,
+                    "model": task.model,
+                    "heartbeats": task.heartbeats,
+                    "error": err_msg,
+                    "status_code": status_code,
+                }
             task.status = "failed"
             task.stage = "failed"
             task.error = err_msg
@@ -751,6 +859,7 @@ class TaskScheduler:
                     "progress": task.progress,
                     "error": err_msg,
                     "status_code": status_code,
+                    "result": task.result,
                 }
             )
             task.finish_broadcast()

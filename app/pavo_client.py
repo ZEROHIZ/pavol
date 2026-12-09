@@ -41,12 +41,92 @@ class PavoUpstreamError(RuntimeError):
         status_code: int = 502,
         retryable: bool = True,
         code: str = "",
+        details: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.message = message
         self.status_code = status_code
         self.retryable = retryable
         self.code = code
+        self.details = details
+
+
+_QUEUE_FULL_KEYWORDS: tuple[str, ...] = (
+    "队列已达上限",
+    "等待队列",
+    "队列已满",
+    "当前请求较多",
+    "暂时无法生成",
+    "queue full",
+    "queue limit",
+    "rate limit",
+    "too many requests",
+)
+_UPSTREAM_FAILURE_KEYWORDS: tuple[str, ...] = (
+    *_QUEUE_FULL_KEYWORDS,
+    "升级会员",
+    "购买积分",
+    "余额不足",
+    "额度不足",
+    "insufficient",
+    "quota exceeded",
+    "rejected",
+)
+_TEXT_FIELD_KEYS: tuple[str, ...] = (
+    "content",
+    "delta",
+    "text",
+    "message",
+    "msg",
+    "error",
+    "reason",
+    "detail",
+    "title",
+    "description",
+    "tip",
+    "notice",
+)
+
+
+def _is_queue_full_text(text: str) -> bool:
+    lower = (text or "").lower()
+    return any(kw in lower for kw in _QUEUE_FULL_KEYWORDS)
+
+
+def _is_failure_hint_text(text: str) -> bool:
+    lower = (text or "").lower()
+    return any(kw in lower for kw in _UPSTREAM_FAILURE_KEYWORDS)
+
+
+def _extract_text_fragments(obj: Any, depth: int = 0) -> list[str]:
+    """从未知或嵌套的 SSE JSON 载荷中安全提取可读文本提示/错误片段。"""
+    if depth > 5 or obj is None:
+        return []
+    fragments: list[str] = []
+    if isinstance(obj, str):
+        val = obj.strip()
+        if val and val.lower() not in ("ok", "true", "false", "success", "heartbeat", "agentend", "nodestart", "nodeend"):
+            fragments.append(val)
+        return fragments
+    if isinstance(obj, list):
+        for item in obj[:20]:
+            fragments.extend(_extract_text_fragments(item, depth + 1))
+        return fragments
+    if isinstance(obj, dict):
+        for key in _TEXT_FIELD_KEYS:
+            if key in obj and obj[key] is not None:
+                fragments.extend(_extract_text_fragments(obj[key], depth + 1))
+        for nest_key in ("data", "card", "payload", "result", "error_info"):
+            if nest_key in obj and obj[nest_key] is not None:
+                fragments.extend(_extract_text_fragments(obj[nest_key], depth + 1))
+    # 去重保序
+    seen: set[str] = set()
+    unique: list[str] = []
+    for f in fragments:
+        if f not in seen:
+            seen.add(f)
+            unique.append(f)
+    return unique
 
 
 def build_headers(token: str = "", accept: str = "*/*", include_content_type: bool = True) -> dict[str, str]:
@@ -565,11 +645,31 @@ async def run_generation_sse(
     image_urls: list[str] = []
     thumbnail_urls: list[str] = []
     token_usage: dict[str, Any] = {}
+    raw_events: list[dict[str, Any]] = []
+    upstream_errors: list[str] = []
     agent_ended = False
 
     def _append_unique(target: list[str], value: Any) -> None:
         if isinstance(value, str) and value and value not in target:
             target.append(value)
+
+    def _build_diagnostics() -> dict[str, Any]:
+        return {
+            "conversation_id": payload.get("conversation_id", ""),
+            "model": payload.get("model", ""),
+            "mode": payload.get("mode", ""),
+            "elapsed": round(time.monotonic() - t0, 2),
+            "heartbeats": heartbeats,
+            "text": "".join(text_chunks),
+            "urls": urls,
+            "image_urls": image_urls,
+            "video_urls": video_urls,
+            "thumbnail_urls": thumbnail_urls,
+            "results": results,
+            "token_usage": token_usage,
+            "raw_events": raw_events,
+            "upstream_errors": upstream_errors,
+        }
 
     try:
         async with _create_client(proxy_url=proxy_url) as client:
@@ -585,13 +685,17 @@ async def run_generation_sse(
                         f"上游鉴权失败 (HTTP {resp.status_code}): {body_text[:300]}",
                         status_code=resp.status_code,
                         retryable=False,
+                        details=_build_diagnostics(),
                     )
                 if resp.status_code >= 400:
                     body_text = (await resp.aread()).decode("utf-8", "ignore")
+                    is_q_full = resp.status_code == 429 or _is_queue_full_text(body_text)
                     raise PavoUpstreamError(
                         f"上游流请求失败 (HTTP {resp.status_code}): {body_text[:300]}",
-                        status_code=resp.status_code,
-                        retryable=resp.status_code >= 500 or resp.status_code == 429,
+                        status_code=429 if is_q_full else resp.status_code,
+                        retryable=resp.status_code >= 500 or is_q_full,
+                        code="upstream_queue_full" if is_q_full else "http_error",
+                        details=_build_diagnostics(),
                     )
 
                 line_iter = resp.aiter_lines()
@@ -621,8 +725,10 @@ async def run_generation_sse(
                         continue
 
                     elapsed = round(time.monotonic() - t0, 2)
+                    evt = event_name or (data.get("type") if isinstance(data, dict) else "") or "message"
+                    evt_lower = str(evt).lower()
 
-                    if event_name == "Heartbeat":
+                    if evt_lower == "heartbeat":
                         heartbeats += 1
                         await _emit_progress(
                             on_progress,
@@ -634,10 +740,25 @@ async def run_generation_sse(
                         )
                         continue
 
-                    if event_name == "Message":
-                        content = (data.get("data") or {}).get("content", "")
+                    if len(raw_events) < 40:
+                        raw_events.append(
+                            {
+                                "event": evt,
+                                "elapsed": elapsed,
+                                "data": raw_data[:300],
+                            }
+                        )
+
+                    if evt_lower in ("message", "agentmessage", "assistantmessage", "text", "textdelta", "delta", "chunk") or evt_lower.endswith("message"):
+                        inner_data = data.get("data") if isinstance(data, dict) else None
+                        if isinstance(inner_data, dict) and isinstance(inner_data.get("content"), str):
+                            content = inner_data["content"]
+                        else:
+                            content = " ".join(_extract_text_fragments(data))
                         if content:
                             text_chunks.append(content)
+                            if _is_failure_hint_text(content):
+                                _append_unique(upstream_errors, content)
                             await _emit_progress(
                                 on_progress,
                                 {
@@ -648,20 +769,20 @@ async def run_generation_sse(
                             )
                         continue
 
-                    if event_name in ("NodeStart", "NodeEnd", "GenerationStart"):
+                    if evt_lower in ("nodestart", "nodeend", "generationstart"):
                         await _emit_progress(
                             on_progress,
                             {
-                                "type": event_name.lower(),
-                                "event": event_name,
-                                "data": data.get("data", data),
+                                "type": evt_lower,
+                                "event": evt,
+                                "data": data.get("data", data) if isinstance(data, dict) else data,
                                 "elapsed": elapsed,
                             },
                         )
                         continue
 
-                    if event_name == "TokenUsage":
-                        token_usage = data.get("data", data)
+                    if evt_lower == "tokenusage":
+                        token_usage = data.get("data", data) if isinstance(data, dict) else {}
                         await _emit_progress(
                             on_progress,
                             {
@@ -672,9 +793,9 @@ async def run_generation_sse(
                         )
                         continue
 
-                    if event_name == "GenerationSuccess":
+                    if evt_lower == "generationsuccess":
                         is_video = payload.get("mode") in ("omni_to_video", "frames_to_video")
-                        batch = (data.get("data") or {}).get("results") or []
+                        batch = ((data.get("data") or {}).get("results") or []) if isinstance(data, dict) else []
                         for item in batch:
                             if isinstance(item, dict):
                                 results.append(item)
@@ -682,6 +803,9 @@ async def run_generation_sse(
                                 vu = item.get("video_url")
                                 tu = item.get("thumbnail_url")
                                 primary = vu or u
+                                if item.get("success") is False or (not primary and item.get("message") not in (None, "", "ok")):
+                                    err_reason = str(item.get("message") or item.get("error") or "生成结果失败")
+                                    _append_unique(upstream_errors, err_reason)
                                 _append_unique(urls, primary)
                                 _append_unique(urls, u)
                                 if is_video:
@@ -700,44 +824,84 @@ async def run_generation_sse(
                         )
                         continue
 
-                    if event_name == "error":
-                        err_data = data.get("data") if isinstance(data, dict) else {}
-                        err_msg = ""
-                        if isinstance(err_data, dict):
-                            err_msg = str(err_data.get("message") or err_data.get("error") or err_data.get("msg") or "")
-                        if not err_msg and isinstance(data, dict):
-                            err_msg = str(data.get("message") or data.get("msg") or raw_data[:300])
+                    if any(k in evt_lower for k in ("error", "fail", "limit", "quota", "reject")):
+                        frags = _extract_text_fragments(data)
+                        err_msg = "；".join(frags) if frags else raw_data[:300]
+                        _append_unique(upstream_errors, err_msg)
+                        is_q_full = _is_queue_full_text(err_msg)
                         raise PavoUpstreamError(
-                            f"上游生成返回错误: {err_msg or raw_data[:300]}",
-                            status_code=502,
+                            f"上游生成返回错误: {err_msg}",
+                            status_code=429 if is_q_full else 502,
                             retryable=True,
+                            code="upstream_queue_full" if is_q_full else "upstream_error",
+                            details=_build_diagnostics(),
                         )
 
-                    if event_name == "AgentEnd":
+                    if evt_lower == "agentend":
+                        frags = _extract_text_fragments(data)
+                        for f in frags:
+                            if _is_failure_hint_text(f):
+                                _append_unique(upstream_errors, f)
                         agent_ended = True
                         break
+
+                    # 其他未显式枚举的事件（如队列提示卡片、工具返回、状态提示）：提取文本并检测错误关键词
+                    extra_frags = _extract_text_fragments(data)
+                    if extra_frags:
+                        joined = " ".join(extra_frags)
+                        text_chunks.append(joined)
+                        if _is_failure_hint_text(joined):
+                            _append_unique(upstream_errors, joined)
+                        await _emit_progress(
+                            on_progress,
+                            {
+                                "type": "message",
+                                "content": joined,
+                                "elapsed": elapsed,
+                            },
+                        )
     except TimeoutError as exc:
-        raise PavoUpstreamError(f"等待上游生成超时 ({int(timeout_seconds)}s)", status_code=504, retryable=True) from exc
+        raise PavoUpstreamError(
+            f"等待上游生成超时 ({int(timeout_seconds)}s)",
+            status_code=504,
+            retryable=True,
+            code="timeout",
+            details=_build_diagnostics(),
+        ) from exc
     except httpx.HTTPError as exc:
-        raise PavoUpstreamError(f"SSE 流网络传输中断: {exc}", status_code=502, retryable=True) from exc
+        raise PavoUpstreamError(
+            f"SSE 流网络传输中断: {exc}",
+            status_code=502,
+            retryable=True,
+            code="network_error",
+            details=_build_diagnostics(),
+        ) from exc
 
-    if not agent_ended and not urls and not text_chunks:
-        raise PavoUpstreamError("上游 SSE 流意外中断，未收到生成结果", status_code=502, retryable=True)
+    full_text = "".join(text_chunks).strip()
+    if not urls:
+        if upstream_errors:
+            err_msg = "；".join(upstream_errors)
+        elif full_text:
+            err_msg = f"上游未返回媒体结果: {full_text[:400]}"
+        elif not agent_ended:
+            err_msg = "上游 SSE 流意外中断，未收到生成结果"
+        else:
+            err_msg = "上游已结束但未返回任何图片或视频结果"
 
-    return {
-        "conversation_id": payload.get("conversation_id", ""),
-        "model": payload.get("model", ""),
-        "mode": payload.get("mode", ""),
-        "elapsed": round(time.monotonic() - t0, 2),
-        "heartbeats": heartbeats,
-        "text": "".join(text_chunks),
-        "urls": urls,
-        "image_urls": image_urls,
-        "video_urls": video_urls,
-        "thumbnail_urls": thumbnail_urls,
-        "results": results,
-        "token_usage": token_usage,
-    }
+        is_q_full = (
+            _is_queue_full_text(err_msg)
+            or _is_queue_full_text(full_text)
+            or _is_queue_full_text(json.dumps(raw_events, ensure_ascii=False))
+        )
+        raise PavoUpstreamError(
+            err_msg,
+            status_code=429 if is_q_full else 502,
+            retryable=True,
+            code="upstream_queue_full" if is_q_full else "empty_result",
+            details=_build_diagnostics(),
+        )
+
+    return _build_diagnostics()
 
 
 async def test_account(

@@ -117,6 +117,7 @@
       generating: '上游生成中',
       finalizing: '整理结果',
       retrying: '故障切换重试',
+      cooldown_wait: '等待上游队列冷却',
       completed: '已完成',
       failed: '执行失败',
       cancelled: '已取消',
@@ -364,6 +365,7 @@
                 <div class="progress-fill" style="width: ${progress}%;"></div>
               </div>
               <div class="cell-sub mono">心跳 ${t.heartbeats ?? 0}${escapeHtml(retryMeta)}</div>
+              ${t.status === 'failed' && t.error ? `<div class="cell-sub text-red truncate" title="${escapeHtml(t.error)}">${escapeHtml(t.error)}</div>` : ''}
             </td>
             <td>${escapeHtml(t.account_name || (t.account_id ? `账号 #${t.account_id}` : '待分配'))}</td>
             <td class="mono">
