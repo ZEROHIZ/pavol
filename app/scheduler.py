@@ -4,7 +4,8 @@ Pavo2API 任务调度与并发控制模块。
 1. 实现单例 TaskScheduler：按单账号默认并发（或账号覆盖并发）分配执行槽位，动态计算总槽位；
 2. 支持 least_loaded / random / round_robin 轮询与指定 account_id，满载时进入 FIFO 队列并支持排队超时；
 3. 支持单条任务取消、取消全部待执行、清理历史、失败自动切换可用账号重试（记录 token_failovers）与连续失败自动禁用；
-4. 为每个 QueueTask 维护事件订阅广播（支持 SSE 订阅与异步结果等待），完成后写入 request_logs 并更新账号计数。
+4. 为每个 QueueTask 维护事件订阅广播（支持 SSE 订阅与异步结果等待），完成后写入 request_logs 并更新账号计数；
+5. 按账号持久化并沿用无限画布 conversation_id（默认每 30 次自动更换，可配置 0 为永久沿用；不同账号及故障切换严格隔离）。
 """
 
 from __future__ import annotations
@@ -40,6 +41,7 @@ class QueueTask:
     prompt: str
     params: dict[str, Any]
     pinned_account_id: int | None = None
+    explicit_conversation_id: str = ""
     conversation_id: str = ""
     status: str = "queued"  # queued | running | completed | failed | cancelled
     progress: int = 0
@@ -152,6 +154,7 @@ class TaskScheduler:
         self._tasks: dict[str, QueueTask] = {}
         self._waiting_queue: deque[str] = deque()
         self._in_flight_by_account: dict[int, int] = {}
+        self._conv_locks: dict[int, asyncio.Lock] = {}
         self._rr_cursor: int = 0
         self._condition: asyncio.Condition | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -405,7 +408,8 @@ class TaskScheduler:
             prompt=prompt,
             params=clean_params,
             pinned_account_id=account_id,
-            conversation_id=conversation_id or "",
+            explicit_conversation_id=(conversation_id or "").strip(),
+            conversation_id=(conversation_id or "").strip(),
         )
         self._tasks[task_id] = task
         self._waiting_queue.append(task_id)
@@ -423,6 +427,47 @@ class TaskScheduler:
         task._runner = asyncio.create_task(self._run_task(task))
         return task
 
+    def _get_conv_lock(self, account_id: int) -> asyncio.Lock:
+        lock = self._conv_locks.get(account_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._conv_locks[account_id] = lock
+        return lock
+
+    async def _ensure_account_conversation_id(
+        self,
+        task: QueueTask,
+        account: dict[str, Any],
+        main_proxy: str | None,
+    ) -> tuple[str, bool]:
+        """获取或创建指定账号专属的持久化画布 conversation_id（累计达上限自动轮换，返回 (conv_id, from_account_pool)）。"""
+        if task.explicit_conversation_id:
+            return task.explicit_conversation_id, False
+
+        acc_id = int(account["id"])
+        raw_max_uses = db.get_setting("conversation_max_uses", "30")
+        max_uses = max(0, int("30" if raw_max_uses == "" else raw_max_uses))
+
+        lock = self._get_conv_lock(acc_id)
+        async with lock:
+            fresh = db.get_account(acc_id) or account
+            existing = (fresh.get("conversation_id") or "").strip()
+            use_count = int(fresh.get("conversation_use_count") or 0)
+
+            if existing and (max_uses == 0 or use_count < max_uses):
+                db.update_account(acc_id, conversation_use_count=use_count + 1)
+                return existing, True
+
+            task.stage = "creating_conversation"
+            task.progress = max(task.progress, 15)
+            conv_id = await pavo_client.create_conversation(
+                token=account["token"],
+                title_text="Pavo2API Canvas",
+                proxy_url=main_proxy,
+            )
+            db.update_account(acc_id, conversation_id=conv_id, conversation_use_count=1)
+            return conv_id, True
+
     async def _execute_attempt(
         self,
         task: QueueTask,
@@ -431,6 +476,7 @@ class TaskScheduler:
     ) -> dict[str, Any]:
         """在已锁定槽位的单个账号上执行一次完整上游请求。"""
         token = account["token"]
+        acc_id = int(account["id"])
         main_proxy, media_proxy = pavo_client.resolve_proxy_urls(account.get("proxy_url", ""))
 
         images_input = task.params.get("images")
@@ -471,16 +517,8 @@ class TaskScheduler:
                     media_proxy_url=media_proxy,
                 )
 
-        conv_id = task.conversation_id
-        if not conv_id:
-            task.stage = "creating_conversation"
-            task.progress = max(task.progress, 15)
-            conv_id = await pavo_client.create_conversation(
-                token=token,
-                title_text=task.prompt[:40] or "Pavo2API",
-                proxy_url=main_proxy,
-            )
-            task.conversation_id = conv_id
+        conv_id, from_account_pool = await self._ensure_account_conversation_id(task, account, main_proxy)
+        task.conversation_id = conv_id
 
         if task.operation_type == "video":
             payload = pavo_client.build_video_payload(
@@ -540,14 +578,22 @@ class TaskScheduler:
                 }
             )
 
-        return await pavo_client.run_generation_sse(
-            token=token,
-            payload=payload,
-            timeout_seconds=timeout_seconds,
-            proxy_url=main_proxy,
-            on_progress=_on_progress,
-            cancel_event=task.cancel_event,
-        )
+        try:
+            return await pavo_client.run_generation_sse(
+                token=token,
+                payload=payload,
+                timeout_seconds=timeout_seconds,
+                proxy_url=main_proxy,
+                on_progress=_on_progress,
+                cancel_event=task.cancel_event,
+            )
+        except PavoUpstreamError as exc:
+            err_lower = exc.message.lower()
+            if from_account_pool and (exc.status_code == 404 or "conversation" in err_lower):
+                # 仅当上游明确反馈当前画布失效时，清理该账号缓存的 conversation_id 以便下次重建
+                db.update_account(acc_id, conversation_id="", conversation_use_count=0)
+                task.conversation_id = ""
+            raise
 
     async def _run_task(self, task: QueueTask) -> None:
         """任务调度主生命周期：排队 -> 取槽执行 -> 失败切换重试 -> 写日志。"""
@@ -631,6 +677,7 @@ class TaskScheduler:
                         task.retries += 1
                         task.token_failovers += 1
                         task.conversation_id = ""
+                        task.explicit_conversation_id = ""
                         task.publish(
                             {
                                 "type": "retry",

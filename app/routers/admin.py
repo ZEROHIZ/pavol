@@ -74,6 +74,8 @@ def _enrich_account(acc: dict[str, Any]) -> AccountOut:
         effective_concurrency=eff_conc,
         active_concurrency=int(conc_map.get(int(acc["id"]), 0)),
         proxy_url=str(acc.get("proxy_url") or ""),
+        conversation_id=str(acc.get("conversation_id") or ""),
+        conversation_use_count=int(acc.get("conversation_use_count") or 0),
         image_count=int(acc.get("image_count") or 0),
         video_count=int(acc.get("video_count") or 0),
         error_count=int(acc.get("error_count") or 0),
@@ -234,6 +236,7 @@ async def create_token(
             enabled=body.enabled,
             max_concurrency=body.max_concurrency,
             proxy_url=body.proxy_url,
+            conversation_id=body.conversation_id,
         )
     except sqlite3.IntegrityError as exc:
         raise HTTPException(status_code=400, detail="该 JWT Token 已存在") from exc
@@ -255,6 +258,7 @@ async def export_tokens(_: dict[str, Any] = Depends(require_admin)) -> list[dict
             "enabled": acc["enabled"],
             "max_concurrency": acc["max_concurrency"],
             "proxy_url": acc["proxy_url"],
+            "conversation_id": acc.get("conversation_id", ""),
         }
         for acc in accounts
     ]
@@ -299,6 +303,8 @@ async def update_token(
         updates["max_concurrency"] = body.max_concurrency
     if "proxy_url" in body.model_fields_set:
         updates["proxy_url"] = body.proxy_url or ""
+    if "conversation_id" in body.model_fields_set:
+        updates["conversation_id"] = (body.conversation_id or "").strip()
 
     try:
         acc = db.update_account(account_id, **updates)
@@ -354,7 +360,11 @@ async def test_token(
     main_proxy, _ = pavo_client.resolve_proxy_urls(acc.get("proxy_url", ""))
     res = await pavo_client.test_account(acc["token"], proxy_url=main_proxy)
     if res["ok"]:
-        db.update_account(account_id, last_error="")
+        update_fields: dict[str, Any] = {"last_error": ""}
+        if not acc.get("conversation_id") and res.get("conversation_id"):
+            update_fields["conversation_id"] = res["conversation_id"]
+            update_fields["conversation_use_count"] = 0
+        db.update_account(account_id, **update_fields)
         message = f"Token 检测有效 (延迟 {res['latency_ms']} ms)"
     else:
         err = res.get("error") or "Token 检测失败"
@@ -379,6 +389,7 @@ async def get_settings(_: dict[str, Any] = Depends(require_admin)) -> SettingsOu
         admin_username=s.get("admin_username", config.ADMIN_USER),
         api_key=s.get("api_key", ""),
         default_account_concurrency=int(s.get("default_account_concurrency", "3") or "3"),
+        conversation_max_uses=int(s.get("conversation_max_uses", "30") or "30"),
         image_timeout=int(s.get("image_timeout", "300") or "300"),
         video_timeout=int(s.get("video_timeout", "1500") or "1500"),
         queue_timeout=int(s.get("queue_timeout", "1800") or "1800"),
@@ -447,15 +458,16 @@ async def update_generation_settings(
     _: dict[str, Any] = Depends(require_admin),
 ) -> MessageResponse:
     """更新并发上限、超时时间与重试次数配置。"""
-    db.update_settings(
-        {
-            "default_account_concurrency": str(body.default_account_concurrency),
-            "image_timeout": str(body.image_timeout),
-            "video_timeout": str(body.video_timeout),
-            "queue_timeout": str(body.queue_timeout),
-            "max_retries": str(body.max_retries),
-        }
-    )
+    updates = {
+        "default_account_concurrency": str(body.default_account_concurrency),
+        "image_timeout": str(body.image_timeout),
+        "video_timeout": str(body.video_timeout),
+        "queue_timeout": str(body.queue_timeout),
+        "max_retries": str(body.max_retries),
+    }
+    if "conversation_max_uses" in body.model_fields_set:
+        updates["conversation_max_uses"] = str(body.conversation_max_uses)
+    db.update_settings(updates)
     get_scheduler().notify_state_change()
     return MessageResponse(ok=True, message="生成与并发配置已保存")
 

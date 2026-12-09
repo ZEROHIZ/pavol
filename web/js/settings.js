@@ -154,9 +154,16 @@
                 <input id="set-video-timeout" type="number" min="30" class="form-control" value="${escapeHtml(s.video_timeout ?? 1500)}" />
               </div>
             </div>
-            <div class="form-group" style="margin-top: 12px;">
-              <label class="form-label" for="set-queue-timeout">队列等待超时 (秒)</label>
-              <input id="set-queue-timeout" type="number" min="10" class="form-control" value="${escapeHtml(s.queue_timeout ?? 1800)}" />
+            <div class="form-row" style="margin-top: 12px;">
+              <div class="form-group">
+                <label class="form-label" for="set-queue-timeout">队列等待超时 (秒)</label>
+                <input id="set-queue-timeout" type="number" min="10" class="form-control" value="${escapeHtml(s.queue_timeout ?? 1800)}" />
+              </div>
+              <div class="form-group">
+                <label class="form-label" for="set-conv-max-uses">单画布最大复用次数</label>
+                <input id="set-conv-max-uses" type="number" min="0" max="10000" class="form-control" value="${escapeHtml(s.conversation_max_uses ?? 30)}" />
+                <div class="form-hint">累计达到此次数后自动更换新画布（默认 30，填 0 为永久沿用）。</div>
+              </div>
             </div>
           </div>
           <div class="card-footer">
@@ -354,8 +361,15 @@
 
     containerEl.querySelector('#btn-save-generation')?.addEventListener('click', async (e) => {
       const btn = e.currentTarget;
+      const convMaxRaw = containerEl.querySelector('#set-conv-max-uses').value.trim();
+      const convMaxUses = convMaxRaw === '' ? 30 : Number(convMaxRaw);
+      if (Number.isNaN(convMaxUses) || convMaxUses < 0 || convMaxUses > 10000) {
+        toast('单画布最大复用次数需在 0 ~ 10000 之间', 'warning');
+        return;
+      }
       const payload = {
         default_account_concurrency: Number(containerEl.querySelector('#set-default-conc').value) || 3,
+        conversation_max_uses: convMaxUses,
         image_timeout: Number(containerEl.querySelector('#set-image-timeout').value) || 300,
         video_timeout: Number(containerEl.querySelector('#set-video-timeout').value) || 1500,
         queue_timeout: Number(containerEl.querySelector('#set-queue-timeout').value) || 1800,

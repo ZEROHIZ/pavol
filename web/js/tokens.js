@@ -7,6 +7,7 @@
     toast,
     formatRemainingTime,
     escapeHtml,
+    copyText,
     openModal,
     closeModal,
     confirmDialog,
@@ -17,6 +18,7 @@
     stats: null,
     tokens: [],
     defaultConcurrency: 3,
+    conversationMaxUses: 30,
     loading: false,
   };
 
@@ -45,8 +47,13 @@
       ]);
       state.stats = statsRes || {};
       state.tokens = Array.isArray(tokensRes) ? tokensRes : (tokensRes?.items || tokensRes?.tokens || []);
-      if (settingsRes && settingsRes.default_account_concurrency != null) {
-        state.defaultConcurrency = Number(settingsRes.default_account_concurrency) || 3;
+      if (settingsRes) {
+        if (settingsRes.default_account_concurrency != null) {
+          state.defaultConcurrency = Number(settingsRes.default_account_concurrency) || 3;
+        }
+        if (settingsRes.conversation_max_uses != null) {
+          state.conversationMaxUses = Number(settingsRes.conversation_max_uses);
+        }
       }
     } catch (err) {
       if (err && err.status === 401) return;
@@ -110,7 +117,7 @@
     if (!state.tokens.length) {
       return `
         <tr>
-          <td colspan="8">
+          <td colspan="9">
             <div class="empty-state">
               <div class="empty-state-title">暂无 Token 账号</div>
               <div class="empty-state-desc">点击右上角「+ 新增」或「批量导入」添加 Pavo JWT Token。</div>
@@ -127,6 +134,15 @@
         const activeConc = acc.active_concurrency ?? acc.running_tasks ?? 0;
         const consecErr = Number(acc.consecutive_errors || 0);
         const errTitle = acc.last_error ? `title="${escapeHtml(acc.last_error)}"` : '';
+        const convId = String(acc.conversation_id || '');
+        const convUses = Number(acc.conversation_use_count || 0);
+        const convLimitText = state.conversationMaxUses > 0 ? `已用 ${convUses} / ${state.conversationMaxUses} 次` : `已用 ${convUses} 次`;
+        const convHtml = convId
+          ? `
+            <button type="button" class="badge badge-blue mono" style="cursor: pointer;" data-copy-conv="${escapeHtml(convId)}" title="点击复制完整画布 ID: ${escapeHtml(convId)}">${escapeHtml(convId.length > 14 ? `${convId.slice(0, 12)}...` : convId)}</button>
+            <div class="cell-sub mono">${escapeHtml(convLimitText)}</div>
+          `
+          : '<span class="text-faint" style="font-size: 12px;">首次自动创建</span>';
 
         return `
           <tr data-id="${acc.id}">
@@ -135,6 +151,7 @@
               <div class="cell-sub mono">${escapeHtml(acc.jwt_sub || '-')}</div>
             </td>
             <td><span class="badge ${badgeCls}">${statusText}</span></td>
+            <td>${convHtml}</td>
             <td class="${rem.expired ? 'text-red' : ''}">${escapeHtml(rem.text)}</td>
             <td class="mono">${activeConc} / ${effConcurrency}</td>
             <td>${acc.image_count ?? 0}</td>
@@ -178,6 +195,7 @@
             <tr>
               <th>备注 / UserID</th>
               <th>状态</th>
+              <th>画布 ID</th>
               <th>剩余有效期</th>
               <th>并发</th>
               <th>图片</th>
@@ -189,7 +207,7 @@
           <tbody id="tokens-tbody">
             ${
               state.loading && !state.tokens.length
-                ? '<tr><td colspan="8" class="empty-state">加载中...</td></tr>'
+                ? '<tr><td colspan="9" class="empty-state">加载中...</td></tr>'
                 : renderRows()
             }
           </tbody>
@@ -224,6 +242,10 @@
               <input id="tm-proxy" type="text" class="form-control" placeholder="http://127.0.0.1:7890" value="${escapeHtml(acc?.proxy_url || '')}" />
             </div>
           </div>
+          <div class="form-group">
+            <label class="form-label" for="tm-conv-id">无限画布 ID (conversation_id，选填)</label>
+            <input id="tm-conv-id" type="text" class="form-control mono" placeholder="留空则首次生成时自动创建并长期沿用；清空保存可重置画布" value="${escapeHtml(acc?.conversation_id || '')}" />
+          </div>
           <div class="form-group" style="margin-top: 6px;">
             <label class="checkbox-row">
               <input id="tm-enabled" type="checkbox" ${!isEdit || acc.enabled ? 'checked' : ''} />
@@ -244,6 +266,7 @@
           const token = modal.querySelector('#tm-token').value.trim();
           const concRaw = modal.querySelector('#tm-concurrency').value.trim();
           const proxyUrl = modal.querySelector('#tm-proxy').value.trim();
+          const convId = modal.querySelector('#tm-conv-id').value.trim();
           const enabled = modal.querySelector('#tm-enabled').checked;
 
           if (!isEdit && !token) {
@@ -268,8 +291,10 @@
           };
           if (isEdit) {
             payload.max_concurrency = concNum !== null ? concNum : 0;
-          } else if (concNum !== null) {
-            payload.max_concurrency = concNum;
+            payload.conversation_id = convId;
+          } else {
+            if (concNum !== null) payload.max_concurrency = concNum;
+            if (convId) payload.conversation_id = convId;
           }
           if (token) payload.token = token;
 
@@ -402,6 +427,11 @@
     containerEl.querySelector('#tokens-add-btn')?.addEventListener('click', () => openTokenModal(null));
 
     containerEl.querySelector('#tokens-tbody')?.addEventListener('click', async (e) => {
+      const copyBtn = e.target.closest('button[data-copy-conv]');
+      if (copyBtn) {
+        copyText(copyBtn.getAttribute('data-copy-conv') || '', '画布 ID 已复制');
+        return;
+      }
       const btn = e.target.closest('button[data-action]');
       if (!btn) return;
       const action = btn.dataset.action;

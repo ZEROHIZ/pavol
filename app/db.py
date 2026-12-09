@@ -2,7 +2,7 @@
 Pavo2API SQLite 数据持久化模块。
 核心职责：
 1. 管理 SQLite 连接（启用 WAL 模式与 busy_timeout=5000）及线程安全锁；
-2. 初始化 accounts、settings、request_logs、admin_sessions 四张核心表与默认系统配置；
+2. 初始化 accounts（含持久化画布 conversation_id 列及旧库自动迁移）、settings、request_logs、admin_sessions 四张核心表与默认系统配置；
 3. 提供账号、配置、请求日志、管理员会话的线程安全 CRUD，以及 clear_logs、get_log_by_task_id、get_dashboard_stats。
 """
 
@@ -24,6 +24,7 @@ _CONN: sqlite3.Connection | None = None
 
 DEFAULT_SETTINGS_BASE: dict[str, str] = {
     "default_account_concurrency": "3",
+    "conversation_max_uses": "30",
     "image_timeout": "300",
     "video_timeout": "1500",
     "queue_timeout": "1800",
@@ -89,6 +90,8 @@ def init_db() -> None:
                 enabled INTEGER NOT NULL DEFAULT 1,
                 max_concurrency INTEGER,
                 proxy_url TEXT NOT NULL DEFAULT '',
+                conversation_id TEXT NOT NULL DEFAULT '',
+                conversation_use_count INTEGER NOT NULL DEFAULT 0,
                 image_count INTEGER NOT NULL DEFAULT 0,
                 video_count INTEGER NOT NULL DEFAULT 0,
                 error_count INTEGER NOT NULL DEFAULT 0,
@@ -137,6 +140,20 @@ def init_db() -> None:
             """
         )
 
+        # 兼容旧版数据库：若 accounts 表缺少 conversation_id 列则自动平滑迁移
+        acct_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(accounts)").fetchall()
+        }
+        if "conversation_id" not in acct_cols:
+            conn.execute(
+                "ALTER TABLE accounts ADD COLUMN conversation_id TEXT NOT NULL DEFAULT ''"
+            )
+        if "conversation_use_count" not in acct_cols:
+            conn.execute(
+                "ALTER TABLE accounts ADD COLUMN conversation_use_count INTEGER NOT NULL DEFAULT 0"
+            )
+
         defaults = dict(DEFAULT_SETTINGS_BASE)
         defaults["admin_username"] = config.ADMIN_USER
         defaults["admin_password_hash"] = hash_password(config.ADMIN_PASS)
@@ -171,6 +188,8 @@ def _row_to_account(row: sqlite3.Row) -> dict[str, Any]:
     data["jwt_exp"] = jwt_exp
     data["is_expired"] = bool(jwt_exp > 0 and jwt_exp <= now)
     data["token_masked"] = mask_token(data.get("token", ""))
+    data["conversation_id"] = str(data.get("conversation_id") or "")
+    data["conversation_use_count"] = int(data.get("conversation_use_count") or 0)
     return data
 
 
@@ -214,6 +233,7 @@ def create_account(
     enabled: bool = True,
     max_concurrency: int | None = None,
     proxy_url: str = "",
+    conversation_id: str = "",
 ) -> dict[str, Any]:
     """创建新账号并自动解析 JWT 元数据。"""
     clean_token = strip_bearer(token)
@@ -225,6 +245,7 @@ def create_account(
     final_exp = int(jwt_exp) if jwt_exp is not None else int(meta["exp"])
     final_name = (name or "").strip() or (f"user-{final_sub[:8]}" if final_sub else "未命名账号")
     conc = int(max_concurrency) if max_concurrency is not None and int(max_concurrency) > 0 else None
+    clean_conv_id = (conversation_id or "").strip()
     now = _now_iso()
 
     with _LOCK:
@@ -233,8 +254,8 @@ def create_account(
             """
             INSERT INTO accounts (
                 name, token, jwt_sub, jwt_exp, enabled, max_concurrency, proxy_url,
-                created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                conversation_id, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 final_name,
@@ -244,6 +265,7 @@ def create_account(
                 1 if enabled else 0,
                 conc,
                 (proxy_url or "").strip(),
+                clean_conv_id,
                 now,
                 now,
             ),
@@ -272,6 +294,9 @@ def update_account(account_id: int, **fields: Any) -> dict[str, Any] | None:
             updates["token"] = clean_token
             updates["jwt_sub"] = meta["sub"]
             updates["jwt_exp"] = int(meta["exp"])
+            # 若更换为不同用户的 Token 且未显式指定新画布 ID，自动清空旧画布 ID 防止跨账号串用
+            if str(meta["sub"] or "") != str(existing["jwt_sub"] or "") and "conversation_id" not in fields:
+                updates["conversation_id"] = ""
         if "enabled" in fields and fields["enabled"] is not None:
             updates["enabled"] = 1 if bool(fields["enabled"]) else 0
             if fields["enabled"]:
@@ -282,6 +307,15 @@ def update_account(account_id: int, **fields: Any) -> dict[str, Any] | None:
             updates["max_concurrency"] = int(val) if val is not None and int(val) > 0 else None
         if "proxy_url" in fields and fields["proxy_url"] is not None:
             updates["proxy_url"] = str(fields["proxy_url"]).strip()
+        if "conversation_id" in fields and fields["conversation_id"] is not None:
+            new_cid = str(fields["conversation_id"]).strip()
+            updates["conversation_id"] = new_cid
+            if new_cid != str(existing["conversation_id"] or "") and "conversation_use_count" not in fields:
+                updates["conversation_use_count"] = 0
+        if "conversation_use_count" in fields and fields["conversation_use_count"] is not None:
+            updates["conversation_use_count"] = max(0, int(fields["conversation_use_count"]))
+        if "token" in fields and updates.get("conversation_id") == "" and "conversation_use_count" not in fields:
+            updates["conversation_use_count"] = 0
         if "last_error" in fields and fields["last_error"] is not None:
             updates["last_error"] = str(fields["last_error"])
 
@@ -411,6 +445,7 @@ def import_accounts(items: list[dict[str, Any]]) -> dict[str, Any]:
                 enabled=bool(item.get("enabled", True)),
                 max_concurrency=item.get("max_concurrency"),
                 proxy_url=str(item.get("proxy_url") or ""),
+                conversation_id=str(item.get("conversation_id") or ""),
             )
             created += 1
         except sqlite3.IntegrityError:

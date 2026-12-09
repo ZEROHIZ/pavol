@@ -55,6 +55,7 @@ class AccountCreate(BaseModel):
     enabled: bool = True
     max_concurrency: int | None = Field(default=None, ge=1, le=100)
     proxy_url: str = Field(default="", max_length=512)
+    conversation_id: str = Field(default="", max_length=128)
 
 
 class AccountUpdate(BaseModel):
@@ -65,6 +66,7 @@ class AccountUpdate(BaseModel):
     enabled: bool | None = None
     max_concurrency: int | None = Field(default=None, ge=0, le=100)
     proxy_url: str | None = Field(default=None, max_length=512)
+    conversation_id: str | None = Field(default=None, max_length=128)
 
 
 class AccountImportItem(BaseModel):
@@ -75,6 +77,7 @@ class AccountImportItem(BaseModel):
     enabled: bool = True
     max_concurrency: int | None = None
     proxy_url: str = ""
+    conversation_id: str = ""
 
 
 class AccountImportRequest(BaseModel):
@@ -98,6 +101,8 @@ class AccountOut(BaseModel):
     effective_concurrency: int
     active_concurrency: int = 0
     proxy_url: str
+    conversation_id: str = ""
+    conversation_use_count: int = 0
     image_count: int
     video_count: int
     error_count: int
@@ -131,6 +136,7 @@ class SettingsOut(BaseModel):
     admin_username: str
     api_key: str
     default_account_concurrency: int
+    conversation_max_uses: int = 30
     image_timeout: int
     video_timeout: int
     queue_timeout: int
@@ -182,6 +188,7 @@ class GenerationSettingsUpdateRequest(BaseModel):
     """更新生成与并发配置请求。"""
 
     default_account_concurrency: int = Field(..., ge=1, le=100)
+    conversation_max_uses: int = Field(default=30, ge=0, le=10000)
     image_timeout: int = Field(..., ge=10, le=7200)
     video_timeout: int = Field(..., ge=10, le=7200)
     queue_timeout: int = Field(..., ge=10, le=7200)
