@@ -126,7 +126,7 @@ console.log(await res.json());`,
           ['mode', 'string', '否', '"omni_to_video"', '生成模式：omni_to_video 或 frames_to_video'],
           ['ratio', 'string', '否', '"auto"', '画幅比例：auto / 9:16 / 16:9 / 1:1 等'],
           ['duration', 'integer', '否', '4', '视频时长（秒，1~60，常用 4 / 5 / 10）'],
-          ['resolution', 'string', '否', '"hd"', '分辨率：sd / hd / uhd'],
+          ['resolution', 'string', '否', '"hd"', '视频仅支持默认 "hd"（实际输出 720P，不可切换；sd/hd/uhd 1K/2K/4K 为生图参数）'],
           ['sound', 'boolean', '否', 'true', '是否生成伴随音频'],
           ['images', 'array', '条件必填', 'null', 'frames_to_video 必填（[首帧, 尾帧(可选)]）；omni_to_video 可选参考图（最多 5 张）。支持 URL、data:base64 或 {url, meta_data}'],
           ['audios', 'array', '否', 'null', '仅 omni_to_video 支持：最多 3 段，每段最短 2 秒，总时长最长 12 秒（多段合计不超过 12 秒）；支持 URL、data:audio/...;base64 或 /v1/files/upload 返回对象'],
@@ -916,8 +916,8 @@ console.log(await res.json());`,
                     <tr>
                       <td class="mono cell-primary">resolution</td>
                       <td class="mono">sd (1K) / hd (2K) / uhd (4K)</td>
-                      <td>生图 & 视频</td>
-                      <td>生成清晰度等级，默认 <code class="mono">hd</code></td>
+                      <td>仅生图</td>
+                      <td>图片生成清晰度等级，默认 <code class="mono">hd</code>（视频固定默认 <code class="mono">hd</code> / 720P，不支持切换）</td>
                     </tr>
                   </tbody>
                 </table>

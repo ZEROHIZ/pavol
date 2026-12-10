@@ -477,11 +477,13 @@ class TaskScheduler:
         acc_id = int(account["id"])
         raw_max_uses = db.get_setting("conversation_max_uses", "30")
         max_uses = max(0, int("30" if raw_max_uses == "" else raw_max_uses))
+        acc_base_url = pavo_client.resolve_account_base_url(account)
         lock = self._get_conv_lock(acc_id)
 
         async with lock:
             for attempt in range(3):
                 fresh = db.get_account(acc_id) or account
+                acc_base_url = pavo_client.resolve_account_base_url(fresh)
                 project_id = (fresh.get("canvas_project_id") or "").strip()
                 canvas_uuid = (fresh.get("canvas_uuid") or "").strip()
                 version = int(fresh.get("canvas_version") or 0)
@@ -494,6 +496,7 @@ class TaskScheduler:
                         token=account["token"],
                         title="Pavo2API Canvas",
                         proxy_url=main_proxy,
+                        base_url=acc_base_url,
                     )
                     project_id = created["project_id"]
                     canvas_uuid = created["canvas_uuid"]
@@ -531,6 +534,7 @@ class TaskScheduler:
                         project_id=project_id,
                         batch_payload=batch_payload,
                         proxy_url=main_proxy,
+                        base_url=acc_base_url,
                     )
                     gen_res = await pavo_client.create_canvas_generation(
                         token=account["token"],
@@ -538,6 +542,7 @@ class TaskScheduler:
                         canvas_uuid=canvas_uuid,
                         node_key=gen_node_key,
                         proxy_url=main_proxy,
+                        base_url=acc_base_url,
                     )
                 except PavoUpstreamError as exc:
                     if exc.code == "canvas_version_conflict" and attempt == 0:
@@ -546,6 +551,7 @@ class TaskScheduler:
                                 token=account["token"],
                                 project_id=project_id,
                                 proxy_url=main_proxy,
+                                base_url=acc_base_url,
                             )
                             db.update_account(
                                 acc_id,
@@ -607,6 +613,7 @@ class TaskScheduler:
                     token=fresh.get("token") or account["token"],
                     project_id=project_id,
                     proxy_url=main_proxy,
+                    base_url=pavo_client.resolve_account_base_url(fresh),
                 )
                 if res.get("version") is not None:
                     db.update_account(acc_id, canvas_version=int(res["version"]))
@@ -622,6 +629,7 @@ class TaskScheduler:
         """在已锁定槽位的单个账号上执行一次完整上游请求（支持 canvas 与 chat 双引擎）。"""
         token = account["token"]
         acc_id = int(account["id"])
+        acc_base_url = pavo_client.resolve_account_base_url(account)
         main_proxy, media_proxy = pavo_client.resolve_proxy_urls(account.get("proxy_url", ""))
         engine = (db.get_setting("generation_engine", "canvas") or "canvas").strip().lower()
         is_canvas = engine == "canvas"
@@ -655,6 +663,7 @@ class TaskScheduler:
                     prefix="image",
                     proxy_url=main_proxy,
                     media_proxy_url=media_proxy,
+                    base_url=acc_base_url,
                     purpose="ugc_image" if is_canvas else "chat_attachment",
                 )
             if audios_input:
@@ -665,6 +674,7 @@ class TaskScheduler:
                     prefix="audio",
                     proxy_url=main_proxy,
                     media_proxy_url=media_proxy,
+                    base_url=acc_base_url,
                     purpose="ugc_audio" if is_canvas else "chat_attachment",
                 )
 
@@ -740,6 +750,7 @@ class TaskScheduler:
                     project_id=project_id,
                     timeout_seconds=timeout_seconds,
                     proxy_url=main_proxy,
+                    base_url=acc_base_url,
                     on_progress=_on_progress,
                     cancel_event=task.cancel_event,
                 )
@@ -767,6 +778,7 @@ class TaskScheduler:
                 token=token,
                 title_text=task.prompt[:40] or "Pavo2API",
                 proxy_url=main_proxy,
+                base_url=acc_base_url,
             )
         task.conversation_id = conv_id
 
@@ -813,6 +825,7 @@ class TaskScheduler:
             payload=payload,
             timeout_seconds=timeout_seconds,
             proxy_url=main_proxy,
+            base_url=acc_base_url,
             on_progress=_on_progress,
             cancel_event=task.cancel_event,
         )

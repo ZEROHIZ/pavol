@@ -131,7 +131,7 @@
 
     if (promptEl) state.prompt = promptEl.value;
     if (ratioEl) state.ratio = ratioEl.value;
-    if (resEl) state.resolution = resEl.value;
+    if (resEl && state.mode === 'generate_image') state.resolution = resEl.value;
     if (durEl) state.duration = Number(durEl.value) || 4;
     if (soundEl) state.sound = Boolean(soundEl.checked);
     if (accEl) state.accountId = accEl.value;
@@ -569,7 +569,7 @@
       prompt: state.prompt,
       mode: isVideo ? state.mode : 'generate_image',
       ratio: state.ratio,
-      resolution: state.resolution,
+      resolution: isVideo ? 'hd' : state.resolution,
       duration: state.duration,
       sound: state.sound,
       images: imagesPayload,
@@ -876,11 +876,17 @@
               </div>
               <div class="form-group">
                 <label class="form-label" for="pg-resolution">分辨率 (resolution)</label>
-                <select id="pg-resolution" class="form-select">
-                  <option value="sd" ${state.resolution === 'sd' ? 'selected' : ''}>sd (1K)</option>
-                  <option value="hd" ${state.resolution === 'hd' ? 'selected' : ''}>hd (2K)</option>
-                  <option value="uhd" ${state.resolution === 'uhd' ? 'selected' : ''}>uhd (4K)</option>
-                </select>
+                ${
+                  isVideo
+                    ? `<select id="pg-resolution" class="form-select" disabled>
+                        <option value="hd" selected>默认 (720P，视频不可调)</option>
+                      </select>`
+                    : `<select id="pg-resolution" class="form-select">
+                        <option value="sd" ${state.resolution === 'sd' ? 'selected' : ''}>sd (1K)</option>
+                        <option value="hd" ${state.resolution === 'hd' ? 'selected' : ''}>hd (2K)</option>
+                        <option value="uhd" ${state.resolution === 'uhd' ? 'selected' : ''}>uhd (4K)</option>
+                      </select>`
+                }
               </div>
             </div>
 

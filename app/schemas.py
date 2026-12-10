@@ -55,6 +55,7 @@ class AccountCreate(BaseModel):
     enabled: bool = True
     max_concurrency: int | None = Field(default=None, ge=1, le=100)
     proxy_url: str = Field(default="", max_length=512)
+    region: Literal["global", "cn"] = "global"
     conversation_id: str = Field(default="", max_length=128)
 
 
@@ -66,6 +67,7 @@ class AccountUpdate(BaseModel):
     enabled: bool | None = None
     max_concurrency: int | None = Field(default=None, ge=0, le=100)
     proxy_url: str | None = Field(default=None, max_length=512)
+    region: Literal["global", "cn"] | None = None
     conversation_id: str | None = Field(default=None, max_length=128)
     canvas_project_id: str | None = Field(default=None, max_length=128)
 
@@ -78,6 +80,7 @@ class AccountImportItem(BaseModel):
     enabled: bool = True
     max_concurrency: int | None = None
     proxy_url: str = ""
+    region: Literal["global", "cn"] = "global"
     conversation_id: str = ""
 
 
@@ -102,6 +105,7 @@ class AccountOut(BaseModel):
     effective_concurrency: int
     active_concurrency: int = 0
     proxy_url: str
+    region: Literal["global", "cn"] = "global"
     conversation_id: str = ""
     conversation_use_count: int = 0
     canvas_project_id: str = ""

@@ -74,6 +74,7 @@ def _enrich_account(acc: dict[str, Any]) -> AccountOut:
         effective_concurrency=eff_conc,
         active_concurrency=int(conc_map.get(int(acc["id"]), 0)),
         proxy_url=str(acc.get("proxy_url") or ""),
+        region="cn" if str(acc.get("region") or "").strip().lower() == "cn" else "global",
         conversation_id=str(acc.get("conversation_id") or ""),
         conversation_use_count=int(acc.get("conversation_use_count") or 0),
         canvas_project_id=str(acc.get("canvas_project_id") or ""),
@@ -240,6 +241,7 @@ async def create_token(
             enabled=body.enabled,
             max_concurrency=body.max_concurrency,
             proxy_url=body.proxy_url,
+            region=body.region,
             conversation_id=body.conversation_id,
         )
     except sqlite3.IntegrityError as exc:
@@ -262,6 +264,7 @@ async def export_tokens(_: dict[str, Any] = Depends(require_admin)) -> list[dict
             "enabled": acc["enabled"],
             "max_concurrency": acc["max_concurrency"],
             "proxy_url": acc["proxy_url"],
+            "region": acc.get("region", "global"),
             "conversation_id": acc.get("conversation_id", ""),
         }
         for acc in accounts
@@ -307,6 +310,8 @@ async def update_token(
         updates["max_concurrency"] = body.max_concurrency
     if "proxy_url" in body.model_fields_set:
         updates["proxy_url"] = body.proxy_url or ""
+    if "region" in body.model_fields_set and body.region is not None:
+        updates["region"] = body.region
     if "conversation_id" in body.model_fields_set:
         updates["conversation_id"] = (body.conversation_id or "").strip()
     if "canvas_project_id" in body.model_fields_set:
@@ -364,7 +369,11 @@ async def test_token(
         raise HTTPException(status_code=404, detail=f"账号 #{account_id} 不存在")
 
     main_proxy, _ = pavo_client.resolve_proxy_urls(acc.get("proxy_url", ""))
-    res = await pavo_client.test_account(acc["token"], proxy_url=main_proxy)
+    res = await pavo_client.test_account(
+        acc["token"],
+        proxy_url=main_proxy,
+        base_url=pavo_client.resolve_account_base_url(acc),
+    )
     if res["ok"]:
         update_fields: dict[str, Any] = {"last_error": ""}
         if not acc.get("conversation_id") and res.get("conversation_id"):
@@ -670,6 +679,7 @@ async def playground_upload(
             content_type=file.content_type,
             proxy_url=main_proxy,
             media_proxy_url=media_proxy,
+            base_url=pavo_client.resolve_account_base_url(acc),
             purpose=purpose,
         )
     except PavoUpstreamError as exc:

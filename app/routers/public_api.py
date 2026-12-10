@@ -294,6 +294,7 @@ async def upload_file(
             content_type=file.content_type,
             proxy_url=main_proxy,
             media_proxy_url=media_proxy,
+            base_url=pavo_client.resolve_account_base_url(acc),
             purpose=purpose,
         )
     except PavoUpstreamError as exc:

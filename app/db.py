@@ -91,6 +91,7 @@ def init_db() -> None:
                 enabled INTEGER NOT NULL DEFAULT 1,
                 max_concurrency INTEGER,
                 proxy_url TEXT NOT NULL DEFAULT '',
+                region TEXT NOT NULL DEFAULT 'global',
                 conversation_id TEXT NOT NULL DEFAULT '',
                 conversation_use_count INTEGER NOT NULL DEFAULT 0,
                 canvas_project_id TEXT NOT NULL DEFAULT '',
@@ -159,6 +160,7 @@ def init_db() -> None:
                 "ALTER TABLE accounts ADD COLUMN conversation_use_count INTEGER NOT NULL DEFAULT 0"
             )
         for col_name, col_def in (
+            ("region", "TEXT NOT NULL DEFAULT 'global'"),
             ("canvas_project_id", "TEXT NOT NULL DEFAULT ''"),
             ("canvas_uuid", "TEXT NOT NULL DEFAULT ''"),
             ("canvas_version", "INTEGER NOT NULL DEFAULT 0"),
@@ -201,6 +203,7 @@ def _row_to_account(row: sqlite3.Row) -> dict[str, Any]:
     data["jwt_exp"] = jwt_exp
     data["is_expired"] = bool(jwt_exp > 0 and jwt_exp <= now)
     data["token_masked"] = mask_token(data.get("token", ""))
+    data["region"] = "cn" if str(data.get("region") or "").strip().lower() == "cn" else "global"
     data["conversation_id"] = str(data.get("conversation_id") or "")
     data["conversation_use_count"] = int(data.get("conversation_use_count") or 0)
     data["canvas_project_id"] = str(data.get("canvas_project_id") or "")
@@ -250,6 +253,7 @@ def create_account(
     enabled: bool = True,
     max_concurrency: int | None = None,
     proxy_url: str = "",
+    region: str = "global",
     conversation_id: str = "",
 ) -> dict[str, Any]:
     """创建新账号并自动解析 JWT 元数据。"""
@@ -262,6 +266,7 @@ def create_account(
     final_exp = int(jwt_exp) if jwt_exp is not None else int(meta["exp"])
     final_name = (name or "").strip() or (f"user-{final_sub[:8]}" if final_sub else "未命名账号")
     conc = int(max_concurrency) if max_concurrency is not None and int(max_concurrency) > 0 else None
+    norm_region = "cn" if str(region or "").strip().lower() == "cn" else "global"
     clean_conv_id = (conversation_id or "").strip()
     now = _now_iso()
 
@@ -271,8 +276,8 @@ def create_account(
             """
             INSERT INTO accounts (
                 name, token, jwt_sub, jwt_exp, enabled, max_concurrency, proxy_url,
-                conversation_id, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                region, conversation_id, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 final_name,
@@ -282,6 +287,7 @@ def create_account(
                 1 if enabled else 0,
                 conc,
                 (proxy_url or "").strip(),
+                norm_region,
                 clean_conv_id,
                 now,
                 now,
@@ -330,6 +336,23 @@ def update_account(account_id: int, **fields: Any) -> dict[str, Any] | None:
             updates["max_concurrency"] = int(val) if val is not None and int(val) > 0 else None
         if "proxy_url" in fields and fields["proxy_url"] is not None:
             updates["proxy_url"] = str(fields["proxy_url"]).strip()
+        if "region" in fields and fields["region"] is not None:
+            new_region = "cn" if str(fields["region"]).strip().lower() == "cn" else "global"
+            updates["region"] = new_region
+            old_region = "cn" if str(existing["region"] or "").strip().lower() == "cn" else "global"
+            if new_region != old_region:
+                if "conversation_id" not in fields:
+                    updates["conversation_id"] = ""
+                if "conversation_use_count" not in fields:
+                    updates["conversation_use_count"] = 0
+                if "canvas_project_id" not in fields:
+                    updates["canvas_project_id"] = ""
+                if "canvas_uuid" not in fields:
+                    updates["canvas_uuid"] = ""
+                if "canvas_version" not in fields:
+                    updates["canvas_version"] = 0
+                if "canvas_use_count" not in fields:
+                    updates["canvas_use_count"] = 0
         if "conversation_id" in fields and fields["conversation_id"] is not None:
             new_cid = str(fields["conversation_id"]).strip()
             updates["conversation_id"] = new_cid
@@ -484,6 +507,7 @@ def import_accounts(items: list[dict[str, Any]]) -> dict[str, Any]:
                 enabled=bool(item.get("enabled", True)),
                 max_concurrency=item.get("max_concurrency"),
                 proxy_url=str(item.get("proxy_url") or ""),
+                region=str(item.get("region") or "global"),
                 conversation_id=str(item.get("conversation_id") or ""),
             )
             created += 1

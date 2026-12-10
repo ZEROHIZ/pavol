@@ -131,13 +131,27 @@ def _extract_text_fragments(obj: Any, depth: int = 0) -> list[str]:
     return unique
 
 
-def build_headers(token: str = "", accept: str = "*/*", include_content_type: bool = True) -> dict[str, str]:
-    """构造 Pavo 上游标准请求头，动态生成时间戳与随机设备 ID。"""
+def _resolve_origin_referer(base_url: str | None = None) -> tuple[str, str]:
+    """根据上游 Base URL 匹配对应的 Origin 与 Referer 请求头。"""
+    resolved = _get_base_url(base_url).lower()
+    if "pavo-ai.cn" in resolved:
+        return "https://app.pavo-ai.cn", "https://app.pavo-ai.cn/"
+    return "https://app.pavo-ai.work", "https://app.pavo-ai.work/"
+
+
+def build_headers(
+    token: str = "",
+    accept: str = "*/*",
+    include_content_type: bool = True,
+    base_url: str | None = None,
+) -> dict[str, str]:
+    """构造 Pavo 上游标准请求头，动态生成时间戳与随机设备 ID 并按站点自动匹配 Origin/Referer。"""
+    origin, referer = _resolve_origin_referer(base_url)
     headers: dict[str, str] = {
         "X-Platform": "1",
         "Cache-Control": "no-cache",
-        "Origin": "https://app.pavo-ai.work",
-        "Referer": "https://app.pavo-ai.work/",
+        "Origin": origin,
+        "Referer": referer,
         "X-App-Timezone": "Asia/Shanghai",
         "X-User-Language": "zh",
         "User-Agent": CHROME_USER_AGENT,
@@ -182,6 +196,14 @@ def _get_base_url(base_url: str | None = None) -> str:
     return raw or "https://api.pixa-ai.work/api/v1"
 
 
+def resolve_account_base_url(account: dict[str, Any] | None = None, region: str | None = None) -> str:
+    """根据账号区域配置返回国际版或国内版上游 Base URL。"""
+    reg = (region or (account.get("region") if isinstance(account, dict) else "") or "global").strip().lower()
+    if reg == "cn":
+        return config.CN_UPSTREAM_BASE_URL
+    return config.UPSTREAM_BASE_URL
+
+
 def _create_client(proxy_url: str | None = None, timeout: httpx.Timeout = DEFAULT_TIMEOUT) -> httpx.AsyncClient:
     """创建配置好超时与可选代理的 httpx.AsyncClient。"""
     kwargs: dict[str, Any] = {
@@ -211,7 +233,7 @@ async def create_conversation(
             resp = await client.post(
                 url,
                 json=payload,
-                headers=build_headers(token, accept="*/*"),
+                headers=build_headers(token, accept="*/*", base_url=base_url),
             )
     except httpx.HTTPError as exc:
         raise PavoUpstreamError(f"创建会话网络异常: {exc}", status_code=502, retryable=True) from exc
@@ -289,7 +311,7 @@ async def upload_media_bytes(
             resp1 = await client.post(
                 f"{api_base}/file/presigned-url",
                 json=presign_payload,
-                headers=build_headers(token, accept="application/json"),
+                headers=build_headers(token, accept="application/json", base_url=api_base),
             )
     except httpx.HTTPError as exc:
         raise PavoUpstreamError(f"获取预签名地址失败: {exc}", status_code=502, retryable=True) from exc
@@ -347,7 +369,7 @@ async def upload_media_bytes(
             resp3 = await client.post(
                 f"{api_base}/file/inspect",
                 json=inspect_payload,
-                headers=build_headers(token, accept="application/json"),
+                headers=build_headers(token, accept="application/json", base_url=api_base),
             )
     except httpx.HTTPError as exc:
         raise PavoUpstreamError(f"文件 inspect 校验网络异常: {exc}", status_code=502, retryable=True) from exc
@@ -823,7 +845,7 @@ async def run_generation_sse(
                 "POST",
                 url,
                 json=payload,
-                headers=build_headers(token, accept="text/event-stream"),
+                headers=build_headers(token, accept="text/event-stream", base_url=base_url),
             ) as resp:
                 if resp.status_code in (401, 403):
                     body_text = (await resp.aread()).decode("utf-8", "ignore")
@@ -1067,7 +1089,7 @@ async def create_canvas_project(
             resp = await client.post(
                 url,
                 json=payload,
-                headers=build_headers(token, accept="*/*"),
+                headers=build_headers(token, accept="*/*", base_url=base_url),
             )
     except httpx.HTTPError as exc:
         raise PavoUpstreamError(f"创建无限画布网络异常: {exc}", status_code=502, retryable=True) from exc
@@ -1345,7 +1367,7 @@ async def submit_canvas_batch(
             resp = await client.post(
                 url,
                 json=batch_payload,
-                headers=build_headers(token, accept="*/*"),
+                headers=build_headers(token, accept="*/*", base_url=base_url),
             )
     except httpx.HTTPError as exc:
         raise PavoUpstreamError(f"画布节点提交网络异常: {exc}", status_code=502, retryable=True) from exc
@@ -1410,7 +1432,7 @@ async def get_canvas_project_detail(
             resp = await client.get(
                 url,
                 params={"uuid": project_id},
-                headers=build_headers(token, accept="*/*"),
+                headers=build_headers(token, accept="*/*", base_url=base_url),
             )
     except httpx.HTTPError as exc:
         raise PavoUpstreamError(f"查询画布详情网络异常: {exc}", status_code=502, retryable=True) from exc
@@ -1667,7 +1689,7 @@ async def create_canvas_generation(
             resp = await client.post(
                 url,
                 json=payload,
-                headers=build_headers(token, accept="*/*"),
+                headers=build_headers(token, accept="*/*", base_url=base_url),
             )
     except httpx.HTTPError as exc:
         raise PavoUpstreamError(f"画布任务提交网络异常: {exc}", status_code=502, retryable=True) from exc
@@ -1800,7 +1822,7 @@ async def poll_canvas_generation(
                 resp = await client.post(
                     url,
                     json={"taskIds": [task_id]},
-                    headers=build_headers(token, accept="*/*"),
+                    headers=build_headers(token, accept="*/*", base_url=base_url),
                 )
             except httpx.HTTPError as exc:
                 raise PavoUpstreamError(

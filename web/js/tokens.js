@@ -151,10 +151,14 @@
               `
               : '<span class="text-faint" style="font-size: 12px;">首次自动创建</span>';
 
+        const regionBadge = acc.region === 'cn'
+          ? '<span class="badge badge-orange" style="margin-left: 6px; font-size: 11px;">国内版</span>'
+          : '<span class="badge badge-gray" style="margin-left: 6px; font-size: 11px;">国际版</span>';
+
         return `
           <tr data-id="${acc.id}">
             <td>
-              <div class="cell-primary">${escapeHtml(acc.name || `账号 #${acc.id}`)}</div>
+              <div class="cell-primary">${escapeHtml(acc.name || `账号 #${acc.id}`)}${regionBadge}</div>
               <div class="cell-sub mono">${escapeHtml(acc.jwt_sub || '-')}</div>
             </td>
             <td><span class="badge ${badgeCls}">${statusText}</span></td>
@@ -231,9 +235,18 @@
       title: isEdit ? '编辑 Token 账号' : '新增 Token 账号',
       bodyHtml: `
         <form id="token-modal-form">
-          <div class="form-group">
-            <label class="form-label" for="tm-name">名称备注</label>
-            <input id="tm-name" type="text" class="form-control" placeholder="例如：主力账号-1" value="${escapeHtml(acc?.name || '')}" />
+          <div class="form-row">
+            <div class="form-group">
+              <label class="form-label" for="tm-name">名称备注</label>
+              <input id="tm-name" type="text" class="form-control" placeholder="例如：主力账号-1" value="${escapeHtml(acc?.name || '')}" />
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="tm-region">站点区域</label>
+              <select id="tm-region" class="form-select">
+                <option value="global" ${acc?.region !== 'cn' ? 'selected' : ''}>国际版 (app.pavo-ai.work)</option>
+                <option value="cn" ${acc?.region === 'cn' ? 'selected' : ''}>国内版 (app.pavo-ai.cn)</option>
+              </select>
+            </div>
           </div>
           <div class="form-group">
             <label class="form-label" for="tm-token">JWT Token ${isEdit ? '(留空表示不修改)' : '*'}</label>
@@ -270,6 +283,7 @@
         const submitBtn = modal.querySelector('#tm-submit');
         submitBtn?.addEventListener('click', async () => {
           const name = modal.querySelector('#tm-name').value.trim();
+          const region = modal.querySelector('#tm-region').value || 'global';
           const token = modal.querySelector('#tm-token').value.trim();
           const concRaw = modal.querySelector('#tm-concurrency').value.trim();
           const proxyUrl = modal.querySelector('#tm-proxy').value.trim();
@@ -293,6 +307,7 @@
 
           const payload = {
             name: name || (isEdit ? acc.name : ''),
+            region,
             proxy_url: proxyUrl || '',
             enabled,
           };
@@ -337,7 +352,7 @@
             id="import-text"
             class="form-textarea mono"
             style="min-height: 200px;"
-            placeholder='支持两种格式：\n1) JSON 数组: [{"name": "账号1", "token": "eyJ...", "max_concurrency": 3}]\n2) 每行一个 JWT Token（或 "备注|eyJ..."）'
+            placeholder='支持两种格式：\n1) JSON 数组: [{"name": "账号1", "token": "eyJ...", "region": "global", "max_concurrency": 3}]\n2) 每行一个 JWT Token（或 "备注|eyJ..."）'
           ></textarea>
           <div class="form-hint">系统会自动解析 JWT 中的 UserID 与过期时间，重复 Token 将被自动跳过或更新。</div>
         </div>

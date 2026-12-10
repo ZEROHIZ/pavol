@@ -8,7 +8,7 @@ Pavo2API 全局配置模块。
 import os
 from pathlib import Path
 
-APP_VERSION: str = "1.2.1"
+APP_VERSION: str = "1.2.2"
 BASE_DIR: Path = Path(__file__).resolve().parent.parent
 WEB_DIR: Path = BASE_DIR / "web"
 
@@ -26,6 +26,10 @@ API_KEY: str = os.getenv("PAVO_API_KEY", "").strip()
 UPSTREAM_BASE_URL: str = (
     os.getenv("PAVO_UPSTREAM_BASE_URL", "https://api.pixa-ai.work/api/v1").strip().rstrip("/")
     or "https://api.pixa-ai.work/api/v1"
+)
+CN_UPSTREAM_BASE_URL: str = (
+    os.getenv("PAVO_CN_UPSTREAM_BASE_URL", "https://api.pavo-ai.cn/api/v1").strip().rstrip("/")
+    or "https://api.pavo-ai.cn/api/v1"
 )
 
 SSE_PING_INTERVAL: int = max(1, int(os.getenv("PAVO_SSE_PING_INTERVAL", "15")))
