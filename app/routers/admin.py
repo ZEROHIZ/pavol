@@ -76,6 +76,10 @@ def _enrich_account(acc: dict[str, Any]) -> AccountOut:
         proxy_url=str(acc.get("proxy_url") or ""),
         conversation_id=str(acc.get("conversation_id") or ""),
         conversation_use_count=int(acc.get("conversation_use_count") or 0),
+        canvas_project_id=str(acc.get("canvas_project_id") or ""),
+        canvas_uuid=str(acc.get("canvas_uuid") or ""),
+        canvas_version=int(acc.get("canvas_version") or 0),
+        canvas_use_count=int(acc.get("canvas_use_count") or 0),
         image_count=int(acc.get("image_count") or 0),
         video_count=int(acc.get("video_count") or 0),
         error_count=int(acc.get("error_count") or 0),
@@ -305,6 +309,8 @@ async def update_token(
         updates["proxy_url"] = body.proxy_url or ""
     if "conversation_id" in body.model_fields_set:
         updates["conversation_id"] = (body.conversation_id or "").strip()
+    if "canvas_project_id" in body.model_fields_set:
+        updates["canvas_project_id"] = (body.canvas_project_id or "").strip()
 
     try:
         acc = db.update_account(account_id, **updates)
@@ -388,6 +394,7 @@ async def get_settings(_: dict[str, Any] = Depends(require_admin)) -> SettingsOu
     return SettingsOut(
         admin_username=s.get("admin_username", config.ADMIN_USER),
         api_key=s.get("api_key", ""),
+        generation_engine=(s.get("generation_engine", "canvas") or "canvas") if (s.get("generation_engine", "canvas") in ("canvas", "chat")) else "canvas",
         default_account_concurrency=int(s.get("default_account_concurrency", "3") or "3"),
         conversation_max_uses=int(s.get("conversation_max_uses", "30") or "30"),
         image_timeout=int(s.get("image_timeout", "300") or "300"),
@@ -465,6 +472,8 @@ async def update_generation_settings(
         "queue_timeout": str(body.queue_timeout),
         "max_retries": str(body.max_retries),
     }
+    if "generation_engine" in body.model_fields_set:
+        updates["generation_engine"] = body.generation_engine
     if "conversation_max_uses" in body.model_fields_set:
         updates["conversation_max_uses"] = str(body.conversation_max_uses)
     db.update_settings(updates)
@@ -653,6 +662,7 @@ async def playground_upload(
     data = await file.read()
     main_proxy, media_proxy = pavo_client.resolve_proxy_urls(acc.get("proxy_url", ""))
     try:
+        purpose = pavo_client.resolve_upload_purpose(file.filename or "upload.bin", file.content_type)
         res = await pavo_client.upload_media_bytes(
             token=acc["token"],
             data=data,
@@ -660,6 +670,7 @@ async def playground_upload(
             content_type=file.content_type,
             proxy_url=main_proxy,
             media_proxy_url=media_proxy,
+            purpose=purpose,
         )
     except PavoUpstreamError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc

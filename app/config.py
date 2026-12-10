@@ -8,7 +8,7 @@ Pavo2API 全局配置模块。
 import os
 from pathlib import Path
 
-APP_VERSION: str = "1.1.3"
+APP_VERSION: str = "1.2.0"
 BASE_DIR: Path = Path(__file__).resolve().parent.parent
 WEB_DIR: Path = BASE_DIR / "web"
 

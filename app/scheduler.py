@@ -5,13 +5,14 @@ Pavo2API 任务调度与并发控制模块。
 2. 支持 least_loaded / random / round_robin 轮询与指定 account_id，满载时进入 FIFO 队列并支持排队超时；
 3. 支持单条任务取消、取消全部待执行、清理历史、失败自动切换可用账号重试（记录 token_failovers）与连续失败自动禁用；
 4. 为每个 QueueTask 维护事件订阅广播（支持 SSE 订阅与异步结果等待），完成后写入 request_logs 并更新账号计数；
-5. 按账号持久化并沿用无限画布 conversation_id（默认每 30 次自动更换，可配置 0 为永久沿用；不同账号及故障切换严格隔离）。
+5. 支持双引擎切换：无限画布模式（canvas，默认 30 次自动新建画布，短轮询真并发）与会话模式（chat，每次独立新建会话）。
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import random
 import time
@@ -24,6 +25,8 @@ from typing import Any
 
 from app import db, pavo_client
 from app.pavo_client import PavoUpstreamError
+
+logger = logging.getLogger(__name__)
 
 TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
 UPSTREAM_QUEUE_COOLDOWN_SECONDS = max(0.5, float(os.getenv("PAVO_QUEUE_COOLDOWN_SECONDS", "20") or "20"))
@@ -158,6 +161,7 @@ class TaskScheduler:
         self._in_flight_by_account: dict[int, int] = {}
         self._account_cooldown_until: dict[int, float] = {}
         self._conv_locks: dict[int, asyncio.Lock] = {}
+        self._canvas_tidy_countdown: dict[int, int] = {}
         self._rr_cursor: int = 0
         self._condition: asyncio.Condition | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -447,39 +451,151 @@ class TaskScheduler:
             self._conv_locks[account_id] = lock
         return lock
 
-    async def _ensure_account_conversation_id(
+    async def _submit_canvas_locked(
         self,
         task: QueueTask,
         account: dict[str, Any],
         main_proxy: str | None,
-    ) -> tuple[str, bool]:
-        """获取或创建指定账号专属的持久化画布 conversation_id（累计达上限自动轮换，返回 (conv_id, from_account_pool)）。"""
-        if task.explicit_conversation_id:
-            return task.explicit_conversation_id, False
-
+        resolved_images: list[dict[str, Any]],
+        resolved_audios: list[dict[str, Any]],
+    ) -> tuple[str, str]:
+        """在账号锁内完成画布项目获取/新建、/nodes/batch 写图与 /generation/create 提交，随后立刻放锁以便并发轮询。"""
         acc_id = int(account["id"])
         raw_max_uses = db.get_setting("conversation_max_uses", "30")
         max_uses = max(0, int("30" if raw_max_uses == "" else raw_max_uses))
+        lock = self._get_conv_lock(acc_id)
+
+        async with lock:
+            for attempt in range(3):
+                fresh = db.get_account(acc_id) or account
+                project_id = (fresh.get("canvas_project_id") or "").strip()
+                canvas_uuid = (fresh.get("canvas_uuid") or "").strip()
+                version = int(fresh.get("canvas_version") or 0)
+                use_count = int(fresh.get("canvas_use_count") or 0)
+
+                if not project_id or not canvas_uuid or (max_uses > 0 and use_count >= max_uses):
+                    task.stage = "creating_conversation"
+                    task.progress = max(task.progress, 15)
+                    created = await pavo_client.create_canvas_project(
+                        token=account["token"],
+                        title="Pavo2API Canvas",
+                        proxy_url=main_proxy,
+                    )
+                    project_id = created["project_id"]
+                    canvas_uuid = created["canvas_uuid"]
+                    version = int(created.get("version") or 0)
+                    use_count = 0
+                    db.update_account(
+                        acc_id,
+                        canvas_project_id=project_id,
+                        canvas_uuid=canvas_uuid,
+                        canvas_version=version,
+                        canvas_use_count=0,
+                    )
+
+                gen_node_key, batch_payload = pavo_client.build_canvas_batch_payload(
+                    canvas_uuid=canvas_uuid,
+                    version=version,
+                    operation_type=task.operation_type,
+                    prompt=task.prompt,
+                    ratio=str(task.params.get("ratio") or ("auto" if task.operation_type == "video" else "9:16")),
+                    resolution=str(task.params.get("resolution") or "hd"),
+                    duration=int(task.params.get("duration") or 4),
+                    sound=bool(task.params.get("sound", True)),
+                    mode=str(task.params.get("mode") or "omni_to_video"),
+                    images=resolved_images,
+                    audios=resolved_audios,
+                    creative_prompt_json=task.params.get("creative_prompt_json"),
+                    slot_index=use_count,
+                )
+
+                try:
+                    next_ver = await pavo_client.submit_canvas_batch(
+                        token=account["token"],
+                        project_id=project_id,
+                        batch_payload=batch_payload,
+                        proxy_url=main_proxy,
+                    )
+                    gen_res = await pavo_client.create_canvas_generation(
+                        token=account["token"],
+                        project_id=project_id,
+                        canvas_uuid=canvas_uuid,
+                        node_key=gen_node_key,
+                        proxy_url=main_proxy,
+                    )
+                except PavoUpstreamError as exc:
+                    if exc.code == "canvas_version_conflict" and attempt == 0:
+                        try:
+                            detail = await pavo_client.get_canvas_project_detail(
+                                token=account["token"],
+                                project_id=project_id,
+                                proxy_url=main_proxy,
+                            )
+                            db.update_account(
+                                acc_id,
+                                canvas_version=int(detail["version"]),
+                                canvas_uuid=detail["canvas_uuid"] or canvas_uuid,
+                            )
+                            continue
+                        except PavoUpstreamError as detail_exc:
+                            if detail_exc.code != "canvas_not_found":
+                                raise
+                    if exc.code == "canvas_not_found" or (exc.code == "canvas_version_conflict" and attempt <= 1):
+                        db.update_account(
+                            acc_id,
+                            canvas_project_id="",
+                            canvas_uuid="",
+                            canvas_version=0,
+                            canvas_use_count=0,
+                        )
+                        continue
+                    raise
+
+                final_ver = int(gen_res["version"]) if gen_res.get("version") is not None else next_ver
+                db.update_account(
+                    acc_id,
+                    canvas_project_id=project_id,
+                    canvas_uuid=canvas_uuid,
+                    canvas_version=final_ver,
+                    canvas_use_count=use_count + 1,
+                )
+                task.conversation_id = project_id
+                return project_id, gen_res["task_id"]
+
+            raise PavoUpstreamError("画布节点提交失败（版本冲突重试耗尽）", status_code=502, retryable=True)
+
+    async def _maybe_tidy_canvas(
+        self,
+        account: dict[str, Any],
+        project_id: str,
+        main_proxy: str | None,
+    ) -> None:
+        """每 1~3 次成功生成后自动整理一次画布节点排版，避免长期复用产生堆积。"""
+        acc_id = int(account["id"])
+        remaining = self._canvas_tidy_countdown.get(acc_id)
+        if remaining is None:
+            remaining = random.randint(1, 3)
+        remaining -= 1
+        if remaining > 0:
+            self._canvas_tidy_countdown[acc_id] = remaining
+            return
+        self._canvas_tidy_countdown[acc_id] = random.randint(1, 3)
 
         lock = self._get_conv_lock(acc_id)
-        async with lock:
-            fresh = db.get_account(acc_id) or account
-            existing = (fresh.get("conversation_id") or "").strip()
-            use_count = int(fresh.get("conversation_use_count") or 0)
-
-            if existing and (max_uses == 0 or use_count < max_uses):
-                db.update_account(acc_id, conversation_use_count=use_count + 1)
-                return existing, True
-
-            task.stage = "creating_conversation"
-            task.progress = max(task.progress, 15)
-            conv_id = await pavo_client.create_conversation(
-                token=account["token"],
-                title_text="Pavo2API Canvas",
-                proxy_url=main_proxy,
-            )
-            db.update_account(acc_id, conversation_id=conv_id, conversation_use_count=1)
-            return conv_id, True
+        try:
+            async with lock:
+                fresh = db.get_account(acc_id) or account
+                if (fresh.get("canvas_project_id") or "").strip() != project_id:
+                    return
+                res = await pavo_client.tidy_canvas_layout(
+                    token=fresh.get("token") or account["token"],
+                    project_id=project_id,
+                    proxy_url=main_proxy,
+                )
+                if res.get("version") is not None:
+                    db.update_account(acc_id, canvas_version=int(res["version"]))
+        except Exception as exc:
+            logger.warning("整理画布失败 (account_id=%s, project_id=%s): %s", acc_id, project_id, exc)
 
     async def _execute_attempt(
         self,
@@ -487,10 +603,12 @@ class TaskScheduler:
         account: dict[str, Any],
         timeout_seconds: float,
     ) -> dict[str, Any]:
-        """在已锁定槽位的单个账号上执行一次完整上游请求。"""
+        """在已锁定槽位的单个账号上执行一次完整上游请求（支持 canvas 与 chat 双引擎）。"""
         token = account["token"]
         acc_id = int(account["id"])
         main_proxy, media_proxy = pavo_client.resolve_proxy_urls(account.get("proxy_url", ""))
+        engine = (db.get_setting("generation_engine", "canvas") or "canvas").strip().lower()
+        is_canvas = engine == "canvas"
 
         images_input = task.params.get("images")
         audios_input = task.params.get("audios")
@@ -519,6 +637,7 @@ class TaskScheduler:
                     prefix="image",
                     proxy_url=main_proxy,
                     media_proxy_url=media_proxy,
+                    purpose="ugc_image" if is_canvas else "chat_attachment",
                 )
             if audios_input:
                 resolved_audios = await pavo_client.resolve_media_list(
@@ -528,9 +647,107 @@ class TaskScheduler:
                     prefix="audio",
                     proxy_url=main_proxy,
                     media_proxy_url=media_proxy,
+                    purpose="ugc_audio" if is_canvas else "chat_attachment",
                 )
 
-        conv_id, from_account_pool = await self._ensure_account_conversation_id(task, account, main_proxy)
+        async def _on_progress(evt: dict[str, Any]) -> None:
+            etype = evt.get("type")
+            if etype == "canvas_progress":
+                task.heartbeats = int(evt.get("heartbeats", task.heartbeats + 1))
+                pct = int(evt.get("progress") or 0)
+                task.progress = max(task.progress, min(95, pct))
+                task.publish(
+                    {
+                        **evt,
+                        "type": "heartbeat",
+                        "status": task.status,
+                        "stage": task.stage,
+                        "progress": task.progress,
+                        "account_id": account["id"],
+                        "account_name": account["name"],
+                    }
+                )
+                return
+            if etype == "heartbeat":
+                task.heartbeats = int(evt.get("heartbeats", task.heartbeats + 1))
+                # 平滑推进进度至最多 90%
+                task.progress = min(90, max(task.progress, 30 + task.heartbeats * 3))
+            elif etype == "generation_success":
+                task.progress = 95
+                task.stage = "finalizing"
+            elif etype == "generationstart":
+                task.progress = max(task.progress, 35)
+            task.publish(
+                {
+                    **evt,
+                    "status": task.status,
+                    "stage": task.stage,
+                    "progress": task.progress,
+                    "account_id": account["id"],
+                    "account_name": account["name"],
+                }
+            )
+
+        if is_canvas:
+            project_id, canvas_task_id = await self._submit_canvas_locked(
+                task=task,
+                account=account,
+                main_proxy=main_proxy,
+                resolved_images=resolved_images,
+                resolved_audios=resolved_audios,
+            )
+            task.stage = "generating"
+            task.progress = max(task.progress, 20)
+            task.publish(
+                {
+                    "type": "status",
+                    "status": "running",
+                    "stage": "generating",
+                    "progress": task.progress,
+                    "conversation_id": project_id,
+                    "canvas_task_id": canvas_task_id,
+                    "account_id": account["id"],
+                    "account_name": account["name"],
+                }
+            )
+            try:
+                result = await pavo_client.poll_canvas_generation(
+                    token=token,
+                    task_id=canvas_task_id,
+                    operation_type=task.operation_type,
+                    model=task.model,
+                    mode=str(task.params.get("mode") or ("omni_to_video" if task.operation_type == "video" else "generate_image")),
+                    project_id=project_id,
+                    timeout_seconds=timeout_seconds,
+                    proxy_url=main_proxy,
+                    on_progress=_on_progress,
+                    cancel_event=task.cancel_event,
+                )
+            except PavoUpstreamError as exc:
+                if exc.status_code == 404 or exc.code == "canvas_not_found":
+                    db.update_account(
+                        acc_id,
+                        canvas_project_id="",
+                        canvas_uuid="",
+                        canvas_version=0,
+                        canvas_use_count=0,
+                    )
+                    task.conversation_id = ""
+                raise
+            await self._maybe_tidy_canvas(account, project_id, main_proxy)
+            return result
+
+        # 会话模式 (chat)：每次请求均使用独立新建会话（除非调用方显式指定 conversation_id）
+        if task.explicit_conversation_id:
+            conv_id = task.explicit_conversation_id
+        else:
+            task.stage = "creating_conversation"
+            task.progress = max(task.progress, 15)
+            conv_id = await pavo_client.create_conversation(
+                token=token,
+                title_text=task.prompt[:40] or "Pavo2API",
+                proxy_url=main_proxy,
+            )
         task.conversation_id = conv_id
 
         if task.operation_type == "video":
@@ -569,44 +786,14 @@ class TaskScheduler:
             }
         )
 
-        async def _on_progress(evt: dict[str, Any]) -> None:
-            etype = evt.get("type")
-            if etype == "heartbeat":
-                task.heartbeats = int(evt.get("heartbeats", task.heartbeats + 1))
-                # 平滑推进进度至最多 90%
-                task.progress = min(90, max(task.progress, 30 + task.heartbeats * 3))
-            elif etype == "generation_success":
-                task.progress = 95
-                task.stage = "finalizing"
-            elif etype == "generationstart":
-                task.progress = max(task.progress, 35)
-            task.publish(
-                {
-                    **evt,
-                    "status": task.status,
-                    "stage": task.stage,
-                    "progress": task.progress,
-                    "account_id": account["id"],
-                    "account_name": account["name"],
-                }
-            )
-
-        try:
-            return await pavo_client.run_generation_sse(
-                token=token,
-                payload=payload,
-                timeout_seconds=timeout_seconds,
-                proxy_url=main_proxy,
-                on_progress=_on_progress,
-                cancel_event=task.cancel_event,
-            )
-        except PavoUpstreamError as exc:
-            err_lower = exc.message.lower()
-            if from_account_pool and (exc.status_code == 404 or "conversation" in err_lower):
-                # 仅当上游明确反馈当前画布失效时，清理该账号缓存的 conversation_id 以便下次重建
-                db.update_account(acc_id, conversation_id="", conversation_use_count=0)
-                task.conversation_id = ""
-            raise
+        return await pavo_client.run_generation_sse(
+            token=token,
+            payload=payload,
+            timeout_seconds=timeout_seconds,
+            proxy_url=main_proxy,
+            on_progress=_on_progress,
+            cancel_event=task.cancel_event,
+        )
 
     async def _run_task(self, task: QueueTask) -> None:
         """任务调度主生命周期：排队 -> 取槽执行 -> 失败切换重试 -> 写日志。"""

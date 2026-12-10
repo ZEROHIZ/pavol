@@ -26,6 +26,15 @@ data/
 
 # 含真实 JWT 的原测试脚本（切勿公开提交到 GitHub）
 pavo_generate_*.py
+创建无限画布.py
+节点链接.py
+上传图片后的节点.py
+无限画布创建图片节点.py
+无限画布的响应.py
+无限画布请求图片.py
+无限画布上传图片.py
+task_id.py
+响应.json
 
 # OS & IDE
 .DS_Store

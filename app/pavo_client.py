@@ -2,8 +2,9 @@
 Pavo 上游异步 HTTP/SSE 客户端模块。
 核心职责：
 1. 构造与 Pavo Web 一致的动态请求头（X-Client-Time-Ms、随机 64 字节 base64 X-Device-Id 等）；
-2. 封装会话创建（/chat/conversation）、三步媒体上传（presigned-url → PUT → inspect）与媒体列表解析（dict/外部 URL 下载上传/data:base64 解码上传）；
-3. 封装生图与视频载荷构建及 SSE 流式生成执行（支持进度回调、超时与异步取消），以及账号/代理连通性测试。
+2. 封装会话创建（/chat/conversation）、无限画布项目创建/详情查询/节点批量提交/生成任务/短轮询/画布整理（nodes/batch）；
+3. 封装三步媒体上传（presigned-url → PUT → inspect）与媒体列表解析（dict/外部 URL 下载上传/data:base64 解码上传）；
+4. 封装生图与视频载荷构建及 SSE 流式生成执行（支持进度回调、超时与异步取消），以及账号/代理连通性测试。
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import json
 import mimetypes
 import os
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 from urllib.parse import urlparse
@@ -257,6 +259,7 @@ async def upload_media_bytes(
     proxy_url: str | None = None,
     media_proxy_url: str | None = None,
     base_url: str | None = None,
+    purpose: str = "chat_attachment",
 ) -> dict[str, Any]:
     """执行 Pavo 三步上传（presigned-url → PUT → inspect），返回 {url, meta_data}。"""
     if not data:
@@ -277,7 +280,7 @@ async def upload_media_bytes(
 
     # 1. 获取预签名上传地址
     presign_payload = {
-        "purpose": "chat_attachment",
+        "purpose": purpose or "chat_attachment",
         "content_type": mime,
         "filename": safe_name,
     }
@@ -429,6 +432,7 @@ async def resolve_media_list(
     proxy_url: str | None = None,
     media_proxy_url: str | None = None,
     base_url: str | None = None,
+    purpose: str = "chat_attachment",
 ) -> list[dict[str, Any]]:
     """统一解析媒体列表：支持完整 dict、data:base64 解码上传、外部 URL 下载并上传。"""
     if not items:
@@ -457,6 +461,7 @@ async def resolve_media_list(
                 proxy_url=proxy_url,
                 media_proxy_url=media_proxy_url,
                 base_url=base_url,
+                purpose=purpose,
             )
             resolved.append(uploaded)
         elif raw_str.startswith(("http://", "https://")):
@@ -475,6 +480,7 @@ async def resolve_media_list(
                 proxy_url=proxy_url,
                 media_proxy_url=media_proxy_url,
                 base_url=base_url,
+                purpose=purpose,
             )
             resolved.append(uploaded)
         else:
@@ -902,6 +908,950 @@ async def run_generation_sse(
         )
 
     return _build_diagnostics()
+
+
+# ==================== 无限画布模式接口 (/pixa/canvas/*) ====================
+
+
+async def create_canvas_project(
+    token: str,
+    title: str = "Pavo2API Canvas",
+    proxy_url: str | None = None,
+    base_url: str | None = None,
+) -> dict[str, Any]:
+    """调用 POST /pixa/canvas/project/create 创建无限画布项目，返回 project_id / canvas_uuid / version。"""
+    url = f"{_get_base_url(base_url)}/pixa/canvas/project/create"
+    payload = {"title": (title or "Pavo2API Canvas")[:60], "cover_url": ""}
+    try:
+        async with _create_client(proxy_url=proxy_url) as client:
+            resp = await client.post(
+                url,
+                json=payload,
+                headers=build_headers(token, accept="*/*"),
+            )
+    except httpx.HTTPError as exc:
+        raise PavoUpstreamError(f"创建无限画布网络异常: {exc}", status_code=502, retryable=True) from exc
+
+    if resp.status_code in (401, 403):
+        raise PavoUpstreamError(
+            f"账号鉴权失败 (HTTP {resp.status_code}): {resp.text[:300]}",
+            status_code=resp.status_code,
+            retryable=False,
+        )
+    if resp.status_code >= 400:
+        raise PavoUpstreamError(
+            f"创建无限画布 HTTP 错误 {resp.status_code}: {resp.text[:300]}",
+            status_code=resp.status_code,
+            retryable=resp.status_code >= 500 or resp.status_code == 429,
+        )
+
+    try:
+        body = resp.json()
+    except ValueError as exc:
+        raise PavoUpstreamError(f"创建无限画布返回非 JSON: {resp.text[:200]}", status_code=502, retryable=True) from exc
+
+    if body.get("code") != "000000":
+        msg = body.get("message") or body.get("msg") or str(body)
+        raise PavoUpstreamError(f"创建无限画布失败: {msg}", status_code=502, retryable=True)
+
+    data = body.get("data") or {}
+    proj = data.get("project") or {}
+    canvas = data.get("canvas") or {}
+    project_id = str(
+        proj.get("project_uuid")
+        or data.get("project_uuid")
+        or data.get("projectId")
+        or ""
+    ).strip()
+    canvas_uuid = str(
+        data.get("canvas_uuid")
+        or data.get("canvasUuid")
+        or canvas.get("canvas_uuid")
+        or canvas.get("canvasUuid")
+        or ""
+    ).strip()
+    version = int(canvas.get("version") if canvas.get("version") is not None else (data.get("version") or 0))
+    if not project_id or not canvas_uuid:
+        raise PavoUpstreamError(f"创建无限画布响应缺少 project_uuid 或 canvas_uuid: {body}", status_code=502, retryable=True)
+
+    return {
+        "project_id": project_id,
+        "canvas_uuid": canvas_uuid,
+        "version": version,
+    }
+
+
+def _make_upload_node(
+    media_item: dict[str, Any],
+    media_type: str,
+    target_node_key: str,
+    idx: int,
+    base_y: int = 40,
+) -> tuple[str, dict[str, Any]]:
+    """构造画布图片/音频 upload 节点。"""
+    prefix = "a" if media_type == "audio" else "i"
+    node_key = f"{prefix}-{uuid.uuid4().hex[:12]}"
+    meta = media_item.get("meta_data") or {}
+    default_ext = "mp3" if media_type == "audio" else "jpg"
+    orig_name = str(meta.get("original_filename") or f"{media_type}_{idx + 1}.{default_ext}")
+    file_stem = os.path.splitext(orig_name)[0] or orig_name
+    default_mime = "audio/mpeg" if media_type == "audio" else "image/jpeg"
+    mime = str(meta.get("content_type") or mimetypes.guess_type(orig_name)[0] or default_mime)
+
+    node_data = {
+        "title": orig_name,
+        "fileName": file_stem,
+        "mediaType": media_type,
+        "node_key": node_key,
+        "task_id": "-1",
+        "mimetype": mime,
+        "url": [str(media_item["url"])],
+        "target": [target_node_key],
+        "isExecutable": False,
+    }
+    node = {
+        "nodeKey": node_key,
+        "type": "upload",
+        "name": orig_name,
+        "position": {"positionX": "40", "positionY": str(base_y + idx * 320)},
+        "measured": {"width": "280", "height": "280"},
+        "parentKey": "",
+        "data": json.dumps(node_data, ensure_ascii=False),
+    }
+    return node_key, node
+
+
+def build_canvas_batch_payload(
+    canvas_uuid: str,
+    version: int,
+    operation_type: str,
+    prompt: str,
+    ratio: str = "9:16",
+    resolution: str = "hd",
+    duration: int = 4,
+    sound: bool = True,
+    mode: str = "omni_to_video",
+    images: list[dict[str, Any]] | None = None,
+    audios: list[dict[str, Any]] | None = None,
+    creative_prompt_json: str | None = None,
+    slot_index: int = 0,
+) -> tuple[str, dict[str, Any]]:
+    """构造单次 /nodes/batch 请求体（同时创建上传素材节点、生成节点及连线），返回 (gen_node_key, payload)。"""
+    is_video = operation_type == "video"
+    gen_node_key = f"{'v' if is_video else 'i'}-{uuid.uuid4().hex[:12]}"
+    gen_type = "video" if is_video else "image"
+
+    norm_images = images or []
+    norm_audios = audios or [] if (is_video and mode != "frames_to_video") else []
+
+    create_nodes: list[dict[str, Any]] = []
+    connections_create: list[dict[str, Any]] = []
+    source_keys: list[str] = []
+    base_y = 40 + max(0, int(slot_index)) * 642
+    upload_idx = 0
+
+    # 音频节点
+    audio_keys: list[str] = []
+    for aud in norm_audios:
+        akey, anode = _make_upload_node(aud, "audio", gen_node_key, upload_idx, base_y=base_y)
+        upload_idx += 1
+        create_nodes.append(anode)
+        audio_keys.append(akey)
+        source_keys.append(akey)
+        connections_create.append(
+            {
+                "connection_id": f"e-audio-{gen_type}-{uuid.uuid4().hex[:6]}",
+                "source": akey,
+                "target": gen_node_key,
+            }
+        )
+
+    # 图片节点
+    image_keys: list[str] = []
+    for img in norm_images:
+        ikey, inode = _make_upload_node(img, "image", gen_node_key, upload_idx, base_y=base_y)
+        upload_idx += 1
+        create_nodes.append(inode)
+        image_keys.append(ikey)
+        source_keys.append(ikey)
+        connections_create.append(
+            {
+                "connection_id": f"e-image-{gen_type}-{uuid.uuid4().hex[:6]}",
+                "source": ikey,
+                "target": gen_node_key,
+            }
+        )
+
+    if is_video:
+        if mode == "frames_to_video":
+            if not norm_images:
+                raise PavoUpstreamError("frames_to_video 模式必须提供 images（首帧/尾帧）", status_code=400, retryable=False)
+            video_mode = "first_last_frame" if len(norm_images) >= 2 else "first_frame"
+            prompt_blocks: list[dict[str, Any]] = [{"type": "text", "content": prompt}]
+        else:
+            video_mode = "reference_image" if (norm_images or norm_audios) else "text_to_video"
+            parsed_blocks: list[dict[str, Any]] | None = None
+            if creative_prompt_json:
+                try:
+                    raw_blocks = json.loads(creative_prompt_json)
+                    if isinstance(raw_blocks, list) and raw_blocks:
+                        parsed_blocks = raw_blocks
+                except ValueError:
+                    parsed_blocks = None
+
+            if parsed_blocks is not None:
+                prompt_blocks = parsed_blocks
+            else:
+                prompt_blocks = []
+                for idx, img in enumerate(norm_images, start=1):
+                    fname = str((img.get("meta_data") or {}).get("original_filename") or f"image_{idx}")
+                    prompt_blocks.append(
+                        {
+                            "type": "image",
+                            "url": img["url"],
+                            "source_index": idx,
+                            "fileName": os.path.splitext(fname)[0] or fname,
+                        }
+                    )
+                prompt_blocks.append({"type": "text", "content": prompt})
+                for idx, aud in enumerate(norm_audios, start=1):
+                    fname = str((aud.get("meta_data") or {}).get("original_filename") or f"audio_{idx}")
+                    prompt_blocks.append(
+                        {
+                            "type": "audio",
+                            "url": aud["url"],
+                            "source_index": idx,
+                            "fileName": os.path.splitext(fname)[0] or fname,
+                        }
+                    )
+
+        gen_name = "视频节点"
+        gen_data: dict[str, Any] = {
+            "title": gen_name,
+            "node_key": gen_node_key,
+            "task_id": "-1",
+            "videoMode": video_mode,
+            "params": {
+                "model": "agnes-video-new-flash",
+                "modeType": ["text_to_video", "first_frame", "first_last_frame", "reference_image"],
+                "settings": {
+                    "ratio": ratio or "auto",
+                    "resolution": resolution or "hd",
+                    "generateAudio": bool(sound),
+                },
+                "duration": int(duration),
+                "power": 0,
+                "prompt": prompt_blocks,
+            },
+            "url": [],
+            "source": source_keys,
+            "isExecutable": True,
+        }
+    else:
+        gen_name = "图片节点"
+        img_prompt_blocks: list[dict[str, Any]] = []
+        for idx, img in enumerate(norm_images, start=1):
+            fname = str((img.get("meta_data") or {}).get("original_filename") or f"image_{idx}")
+            img_prompt_blocks.append(
+                {
+                    "type": "image",
+                    "url": img["url"],
+                    "source_index": idx,
+                    "fileName": os.path.splitext(fname)[0] or fname,
+                }
+            )
+        img_prompt_blocks.append({"type": "text", "content": prompt})
+
+        gen_data = {
+            "title": gen_name,
+            "node_key": gen_node_key,
+            "task_id": "-1",
+            "url": [],
+            "params": {
+                "prompt": img_prompt_blocks,
+                "model": "agnes-image",
+                "modeType": ["text_to_image", "image_to_image"],
+                "count": 1,
+                "settings": {
+                    "ratio": ratio or "9:16",
+                    "resolution": resolution or "hd",
+                    "generateAudio": False,
+                },
+                "power": 0,
+            },
+            "source": source_keys,
+            "isExecutable": True,
+        }
+
+    create_nodes.append(
+        {
+            "nodeKey": gen_node_key,
+            "type": gen_type,
+            "name": gen_name,
+            "position": {"positionX": "440" if (norm_images or norm_audios) else "40", "positionY": str(base_y)},
+            "measured": {"width": "280", "height": "280"},
+            "parentKey": "",
+            "data": json.dumps(gen_data, ensure_ascii=False),
+        }
+    )
+
+    payload = {
+        "canvasUuid": canvas_uuid,
+        "nodes": {
+            "create": create_nodes,
+            "update": [],
+            "delete": [],
+        },
+        "connections": {
+            "create": connections_create,
+            "delete": [],
+        },
+        "version": int(version),
+        "requestId": f"req-{uuid.uuid4()}",
+        "sessionId": f"session-{uuid.uuid4()}",
+        "timestamp": int(time.time() * 1000),
+    }
+    return gen_node_key, payload
+
+
+async def submit_canvas_batch(
+    token: str,
+    project_id: str,
+    batch_payload: dict[str, Any],
+    proxy_url: str | None = None,
+    base_url: str | None = None,
+) -> int:
+    """调用 POST /pixa/canvas/project/{project_id}/nodes/batch 写入节点图并返回最新 version。"""
+    url = f"{_get_base_url(base_url)}/pixa/canvas/project/{project_id}/nodes/batch"
+    try:
+        async with _create_client(proxy_url=proxy_url) as client:
+            resp = await client.post(
+                url,
+                json=batch_payload,
+                headers=build_headers(token, accept="*/*"),
+            )
+    except httpx.HTTPError as exc:
+        raise PavoUpstreamError(f"画布节点提交网络异常: {exc}", status_code=502, retryable=True) from exc
+
+    if resp.status_code in (401, 403):
+        raise PavoUpstreamError(
+            f"账号鉴权失败 (HTTP {resp.status_code}): {resp.text[:300]}",
+            status_code=resp.status_code,
+            retryable=False,
+        )
+    if resp.status_code == 404:
+        raise PavoUpstreamError(
+            f"画布项目不存在 ({project_id}): {resp.text[:200]}",
+            status_code=404,
+            retryable=True,
+            code="canvas_not_found",
+        )
+    if resp.status_code == 409:
+        raise PavoUpstreamError(
+            f"画布版本冲突: {resp.text[:200]}",
+            status_code=409,
+            retryable=True,
+            code="canvas_version_conflict",
+        )
+    if resp.status_code >= 400:
+        raise PavoUpstreamError(
+            f"画布节点提交 HTTP {resp.status_code}: {resp.text[:300]}",
+            status_code=resp.status_code,
+            retryable=resp.status_code >= 500 or resp.status_code == 429,
+        )
+
+    try:
+        body = resp.json()
+    except ValueError as exc:
+        raise PavoUpstreamError(f"画布节点提交返回非 JSON: {resp.text[:200]}", status_code=502, retryable=True) from exc
+
+    if body.get("code") != "000000":
+        msg = str(body.get("message") or body.get("msg") or body)
+        lower = msg.lower()
+        if "version" in lower or "conflict" in lower:
+            raise PavoUpstreamError(f"画布版本冲突: {msg}", status_code=409, retryable=True, code="canvas_version_conflict")
+        if "not found" in lower or "project" in lower:
+            raise PavoUpstreamError(f"画布项目无效: {msg}", status_code=404, retryable=True, code="canvas_not_found")
+        raise PavoUpstreamError(f"画布节点提交失败: {msg}", status_code=502, retryable=True)
+
+    data = body.get("data") or {}
+    if isinstance(data, dict) and data.get("version") is not None:
+        return int(data["version"])
+    return int(batch_payload.get("version") or 0) + 1
+
+
+async def get_canvas_project_detail(
+    token: str,
+    project_id: str,
+    proxy_url: str | None = None,
+    base_url: str | None = None,
+) -> dict[str, Any]:
+    """调用 GET /pixa/canvas/project/detail?uuid={project_id} 获取画布最新版本号、节点与连线列表。"""
+    url = f"{_get_base_url(base_url)}/pixa/canvas/project/detail"
+    try:
+        async with _create_client(proxy_url=proxy_url) as client:
+            resp = await client.get(
+                url,
+                params={"uuid": project_id},
+                headers=build_headers(token, accept="*/*"),
+            )
+    except httpx.HTTPError as exc:
+        raise PavoUpstreamError(f"查询画布详情网络异常: {exc}", status_code=502, retryable=True) from exc
+
+    if resp.status_code in (401, 403):
+        raise PavoUpstreamError(
+            f"账号鉴权失败 (HTTP {resp.status_code}): {resp.text[:300]}",
+            status_code=resp.status_code,
+            retryable=False,
+        )
+    if resp.status_code == 404:
+        raise PavoUpstreamError(
+            f"画布项目不存在 ({project_id}): {resp.text[:200]}",
+            status_code=404,
+            retryable=True,
+            code="canvas_not_found",
+        )
+    if resp.status_code >= 400:
+        raise PavoUpstreamError(
+            f"查询画布详情 HTTP {resp.status_code}: {resp.text[:300]}",
+            status_code=resp.status_code,
+            retryable=resp.status_code >= 500 or resp.status_code == 429,
+        )
+
+    try:
+        body = resp.json()
+    except ValueError as exc:
+        raise PavoUpstreamError(f"查询画布详情返回非 JSON: {resp.text[:200]}", status_code=502, retryable=True) from exc
+
+    if body.get("code") != "000000":
+        msg = str(body.get("message") or body.get("msg") or body)
+        lower = msg.lower()
+        if "not found" in lower or "project" in lower:
+            raise PavoUpstreamError(f"画布项目无效: {msg}", status_code=404, retryable=True, code="canvas_not_found")
+        raise PavoUpstreamError(f"查询画布详情失败: {msg}", status_code=502, retryable=True)
+
+    data = body.get("data") or {}
+    current_canvas = data.get("current_canvas") or {}
+    version_val = data.get("version") if data.get("version") is not None else (current_canvas.get("version") or 0)
+    return {
+        "project_id": project_id,
+        "canvas_uuid": str(current_canvas.get("canvas_uuid") or ""),
+        "version": int(version_val),
+        "nodes": data.get("node_list") or [],
+        "connections": data.get("connection_list") or [],
+    }
+
+
+def _node_key_of(node: dict[str, Any]) -> str:
+    return str(node.get("node_key") or node.get("nodeKey") or "")
+
+
+def _node_height_of(node: dict[str, Any]) -> int:
+    measured = node.get("measured") or {}
+    raw_h = measured.get("height")
+    try:
+        h = int(float(raw_h))
+        if h > 0:
+            return h
+    except (TypeError, ValueError):
+        pass
+    ntype = str(node.get("node_type") or node.get("type") or "")
+    return 522 if ntype in ("image", "video") else 280
+
+
+def _node_width_of(node: dict[str, Any]) -> int:
+    measured = node.get("measured") or {}
+    raw_w = measured.get("width")
+    try:
+        w = int(float(raw_w))
+        if w > 0:
+            return w
+    except (TypeError, ValueError):
+        pass
+    return 280
+
+
+def build_canvas_tidy_payload(
+    canvas_uuid: str,
+    version: int,
+    nodes: list[dict[str, Any]],
+    connections: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """根据当前节点与连线关系计算无重叠网格坐标，构造整理画布的 nodes/batch update 载荷。"""
+    node_map: dict[str, dict[str, Any]] = {}
+    ordered_keys: list[str] = []
+    # 按 id / 创建顺序稳定排列
+    sorted_nodes = sorted(
+        enumerate(nodes),
+        key=lambda pair: (str(pair[1].get("created_at") or ""), int(pair[1].get("id") or 0), pair[0]),
+    )
+    for _, node in sorted_nodes:
+        key = _node_key_of(node)
+        if key and key not in node_map:
+            node_map[key] = node
+            ordered_keys.append(key)
+
+    sources_by_target: dict[str, list[str]] = {k: [] for k in ordered_keys}
+    linked_as_source: set[str] = set()
+    for conn in connections or []:
+        if not isinstance(conn, dict):
+            continue
+        src = str(conn.get("source") or conn.get("source_node_key") or "")
+        tgt = str(conn.get("target") or conn.get("target_node_key") or "")
+        if src in node_map and tgt in node_map and src != tgt:
+            if src not in sources_by_target[tgt]:
+                sources_by_target[tgt].append(src)
+            linked_as_source.add(src)
+
+    # 兜底：若 connection_list 为空但 node.data.source 记录了来源节点，也视为关联关系
+    for key in ordered_keys:
+        raw_data = node_map[key].get("data")
+        parsed_data = raw_data
+        if isinstance(raw_data, str):
+            try:
+                parsed_data = json.loads(raw_data)
+            except ValueError:
+                parsed_data = {}
+        if isinstance(parsed_data, dict):
+            for src in parsed_data.get("source") or []:
+                skey = str(src or "")
+                if skey in node_map and skey != key:
+                    if skey not in sources_by_target[key]:
+                        sources_by_target[key].append(skey)
+                    linked_as_source.add(skey)
+
+    placed_coords: dict[str, tuple[int, int]] = {}
+    cursor_y = 40
+    group_gap_y = 120
+    src_gap_y = 80
+
+    # 先按目标节点成组排布（左侧 X=40 叠放输入节点，右侧 X=440 放生成节点）
+    for key in ordered_keys:
+        if key in placed_coords:
+            continue
+        srcs = [s for s in sources_by_target.get(key, []) if s not in placed_coords]
+        if not srcs:
+            continue
+
+        src_y = cursor_y
+        for skey in srcs:
+            placed_coords[skey] = (40, src_y)
+            src_y += _node_height_of(node_map[skey]) + src_gap_y
+        src_col_height = max(0, src_y - cursor_y - src_gap_y)
+
+        placed_coords[key] = (440, cursor_y)
+        tgt_height = _node_height_of(node_map[key])
+        cursor_y += max(src_col_height, tgt_height) + group_gap_y
+
+    # 其余孤立节点单列排布于 X=40
+    for key in ordered_keys:
+        if key in placed_coords:
+            continue
+        placed_coords[key] = (40, cursor_y)
+        cursor_y += _node_height_of(node_map[key]) + group_gap_y
+
+    update_nodes: list[dict[str, Any]] = []
+    for key in ordered_keys:
+        node = node_map[key]
+        x, y = placed_coords[key]
+        w = _node_width_of(node)
+        h = _node_height_of(node)
+        raw_data = node.get("data")
+        data_str = json.dumps(raw_data, ensure_ascii=False) if isinstance(raw_data, dict) else str(raw_data or "{}")
+        update_nodes.append(
+            {
+                "nodeKey": key,
+                "type": str(node.get("node_type") or node.get("type") or "image"),
+                "name": str(node.get("name") or ""),
+                "position": {"positionX": str(x), "positionY": str(y)},
+                "measured": {"width": str(w), "height": str(h)},
+                "parentKey": str(node.get("parent_key") if node.get("parent_key") is not None else (node.get("parentKey") or "")),
+                "data": data_str,
+            }
+        )
+
+    return {
+        "canvasUuid": canvas_uuid,
+        "nodes": {
+            "create": [],
+            "update": update_nodes,
+            "delete": [],
+        },
+        "connections": {
+            "create": [],
+            "delete": [],
+        },
+        "version": int(version),
+        "requestId": f"req-{uuid.uuid4()}",
+        "sessionId": f"session-{uuid.uuid4()}",
+        "timestamp": int(time.time() * 1000),
+    }
+
+
+async def tidy_canvas_layout(
+    token: str,
+    project_id: str,
+    proxy_url: str | None = None,
+    base_url: str | None = None,
+) -> dict[str, Any]:
+    """拉取画布当前节点图并重新排布坐标，消除节点堆积。"""
+    for attempt in range(2):
+        detail = await get_canvas_project_detail(
+            token=token,
+            project_id=project_id,
+            proxy_url=proxy_url,
+            base_url=base_url,
+        )
+        nodes = detail["nodes"]
+        canvas_uuid = detail["canvas_uuid"]
+        if not nodes or not canvas_uuid:
+            return {"version": detail["version"], "node_count": 0, "tidied": False}
+
+        payload = build_canvas_tidy_payload(
+            canvas_uuid=canvas_uuid,
+            version=detail["version"],
+            nodes=nodes,
+            connections=detail["connections"],
+        )
+        try:
+            new_ver = await submit_canvas_batch(
+                token=token,
+                project_id=project_id,
+                batch_payload=payload,
+                proxy_url=proxy_url,
+                base_url=base_url,
+            )
+            return {"version": new_ver, "node_count": len(nodes), "tidied": True}
+        except PavoUpstreamError as exc:
+            if attempt == 0 and exc.code == "canvas_version_conflict":
+                continue
+            raise
+
+    return {"version": None, "node_count": 0, "tidied": False}
+
+
+async def create_canvas_generation(
+    token: str,
+    project_id: str,
+    canvas_uuid: str,
+    node_key: str,
+    proxy_url: str | None = None,
+    base_url: str | None = None,
+) -> dict[str, Any]:
+    """调用 POST /pixa/canvas/project/{project_id}/generation/create 提交节点执行并返回 task_id。"""
+    url = f"{_get_base_url(base_url)}/pixa/canvas/project/{project_id}/generation/create"
+    payload = {
+        "nodeKey": node_key,
+        "requestId": f"req-{uuid.uuid4()}",
+        "canvasUuid": canvas_uuid,
+    }
+    try:
+        async with _create_client(proxy_url=proxy_url) as client:
+            resp = await client.post(
+                url,
+                json=payload,
+                headers=build_headers(token, accept="*/*"),
+            )
+    except httpx.HTTPError as exc:
+        raise PavoUpstreamError(f"画布任务提交网络异常: {exc}", status_code=502, retryable=True) from exc
+
+    if resp.status_code in (401, 403):
+        raise PavoUpstreamError(
+            f"账号鉴权失败 (HTTP {resp.status_code}): {resp.text[:300]}",
+            status_code=resp.status_code,
+            retryable=False,
+        )
+    if resp.status_code >= 400:
+        is_q_full = resp.status_code == 429 or _is_queue_full_text(resp.text)
+        raise PavoUpstreamError(
+            f"画布任务提交 HTTP {resp.status_code}: {resp.text[:300]}",
+            status_code=429 if is_q_full else resp.status_code,
+            retryable=resp.status_code >= 500 or is_q_full,
+            code="upstream_queue_full" if is_q_full else "canvas_create_failed",
+        )
+
+    try:
+        body = resp.json()
+    except ValueError as exc:
+        raise PavoUpstreamError(f"画布任务提交返回非 JSON: {resp.text[:200]}", status_code=502, retryable=True) from exc
+
+    if body.get("code") != "000000":
+        msg = str(body.get("message") or body.get("msg") or body)
+        is_q_full = _is_queue_full_text(msg)
+        raise PavoUpstreamError(
+            f"画布任务提交失败: {msg}",
+            status_code=429 if is_q_full else 502,
+            retryable=True,
+            code="upstream_queue_full" if is_q_full else "canvas_create_failed",
+        )
+
+    data = body.get("data") or {}
+    err_msg = str(data.get("errorMessage") or data.get("errorCode") or "").strip()
+    task_id = str(data.get("task_id") or data.get("taskId") or "").strip()
+    if err_msg or not task_id:
+        reason = err_msg or f"画布任务提交响应缺少 task_id: {body}"
+        is_q_full = _is_queue_full_text(reason)
+        raise PavoUpstreamError(
+            reason,
+            status_code=429 if is_q_full else 502,
+            retryable=True,
+            code="upstream_queue_full" if is_q_full else "canvas_create_failed",
+        )
+
+    return {
+        "task_id": task_id,
+        "version": data.get("version"),
+        "estimated_generation_time": data.get("estimated_generation_time"),
+    }
+
+
+def resolve_upload_purpose(filename: str = "", content_type: str | None = None) -> str:
+    """根据当前生成引擎与媒体 MIME 自动选择 Pavo 上传 purpose。"""
+    engine = (db.get_setting("generation_engine", "canvas") or "canvas").strip().lower()
+    if engine != "canvas":
+        return "chat_attachment"
+    mime = (content_type or "").lower()
+    if not mime and filename:
+        guessed, _ = mimetypes.guess_type(filename)
+        mime = (guessed or "").lower()
+    if mime.startswith("audio/") or filename.lower().endswith((".mp3", ".wav", ".m4a", ".aac", ".ogg")):
+        return "ugc_audio"
+    return "ugc_image"
+
+
+async def poll_canvas_generation(
+    token: str,
+    task_id: str,
+    operation_type: str,
+    model: str,
+    mode: str,
+    project_id: str,
+    timeout_seconds: float = 300.0,
+    poll_interval: float | None = None,
+    proxy_url: str | None = None,
+    base_url: str | None = None,
+    on_progress: ProgressCallback | None = None,
+    cancel_event: asyncio.Event | None = None,
+) -> dict[str, Any]:
+    """短连接轮询 POST /pixa/canvas/generation/progress 直至任务成功、失败或超时。"""
+    url = f"{_get_base_url(base_url)}/pixa/canvas/generation/progress"
+    t0 = time.monotonic()
+    deadline = t0 + max(5.0, float(timeout_seconds))
+    effective_poll = (
+        float(poll_interval)
+        if poll_interval is not None
+        else max(0.05, float(os.getenv("PAVO_CANVAS_POLL_INTERVAL", "2.0") or "2.0"))
+    )
+    polls = 0
+    last_pct = -1
+    last_progress_item: dict[str, Any] = {}
+    is_video = operation_type == "video"
+
+    def _build_canvas_diag(extra: dict[str, Any] | None = None) -> dict[str, Any]:
+        diag: dict[str, Any] = {
+            "conversation_id": project_id,
+            "canvas_project_id": project_id,
+            "canvas_task_id": task_id,
+            "model": model,
+            "mode": mode,
+            "elapsed": round(time.monotonic() - t0, 2),
+            "heartbeats": polls,
+            "engine": "canvas",
+            "last_progress": last_progress_item,
+        }
+        if extra:
+            diag.update(extra)
+        return diag
+
+    async with _create_client(proxy_url=proxy_url) as client:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError("任务已被取消")
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise PavoUpstreamError(
+                    f"等待画布生成超时 ({int(timeout_seconds)}s)",
+                    status_code=504,
+                    retryable=True,
+                    code="timeout",
+                    details=_build_canvas_diag(),
+                )
+
+            polls += 1
+            try:
+                resp = await client.post(
+                    url,
+                    json={"taskIds": [task_id]},
+                    headers=build_headers(token, accept="*/*"),
+                )
+            except httpx.HTTPError as exc:
+                raise PavoUpstreamError(
+                    f"轮询画布进度网络异常: {exc}",
+                    status_code=502,
+                    retryable=True,
+                    code="network_error",
+                    details=_build_canvas_diag(),
+                ) from exc
+
+            if resp.status_code in (401, 403):
+                raise PavoUpstreamError(
+                    f"账号鉴权失败 (HTTP {resp.status_code}): {resp.text[:200]}",
+                    status_code=resp.status_code,
+                    retryable=False,
+                    details=_build_canvas_diag(),
+                )
+
+            if resp.status_code < 400:
+                try:
+                    body = resp.json()
+                except ValueError:
+                    body = {}
+                progresses = (body.get("data") or {}).get("progresses") or []
+                if progresses and isinstance(progresses[0], dict):
+                    item = progresses[0]
+                    last_progress_item = item
+                    status_val = item.get("status")
+                    status_text = str(item.get("statusText") or "").lower()
+                    pct = int(item.get("progressPercent") or 0)
+                    err_code = str(item.get("errorCode") or "").strip()
+                    err_msg = str(item.get("errorMessage") or "").strip()
+                    elapsed = round(time.monotonic() - t0, 2)
+
+                    if pct != last_pct:
+                        last_pct = pct
+                        await _emit_progress(
+                            on_progress,
+                            {
+                                "type": "canvas_progress",
+                                "progress": pct,
+                                "heartbeats": polls,
+                                "elapsed": elapsed,
+                                "status_text": status_text,
+                            },
+                        )
+
+                    # 成功状态 (status == 2 或 statusText == "succeeded")
+                    if status_val == 2 or status_text == "succeeded":
+                        raw_res = item.get("taskResult")
+                        parsed_res: dict[str, Any] = {}
+                        if isinstance(raw_res, dict):
+                            parsed_res = raw_res
+                        elif isinstance(raw_res, str) and raw_res.strip():
+                            try:
+                                parsed_res = json.loads(raw_res)
+                            except ValueError:
+                                parsed_res = {}
+
+                        if parsed_res.get("success") is False or parsed_res.get("error_message") or err_msg:
+                            reason = str(parsed_res.get("error_message") or err_msg or parsed_res.get("message") or err_code or "画布生成失败")
+                            is_q_full = _is_queue_full_text(reason)
+                            raise PavoUpstreamError(
+                                reason,
+                                status_code=429 if is_q_full else 502,
+                                retryable=True,
+                                code="upstream_queue_full" if is_q_full else "canvas_failed",
+                                details=_build_canvas_diag({"task_result": parsed_res}),
+                            )
+
+                        results = parsed_res.get("results") or []
+                        urls: list[str] = []
+                        image_urls: list[str] = []
+                        video_urls: list[str] = []
+                        thumbnail_urls: list[str] = []
+
+                        def _add(target: list[str], v: Any) -> None:
+                            if isinstance(v, str) and v and v not in target:
+                                target.append(v)
+
+                        for res_obj in results:
+                            if not isinstance(res_obj, dict):
+                                continue
+                            u = res_obj.get("url") or res_obj.get("original_url")
+                            if is_video:
+                                vu = res_obj.get("video_url") or u
+                                tu = res_obj.get("first_frame_url") or res_obj.get("thumbnail_url") or res_obj.get("cover_url")
+                                _add(urls, vu)
+                                _add(video_urls, vu)
+                                _add(thumbnail_urls, tu)
+                            else:
+                                tu = res_obj.get("thumbnail_url")
+                                _add(urls, u)
+                                _add(image_urls, u)
+                                _add(thumbnail_urls, tu)
+
+                        if not urls:
+                            raise PavoUpstreamError(
+                                "画布任务已结束但未返回任何媒体 URL",
+                                status_code=502,
+                                retryable=True,
+                                code="empty_result",
+                                details=_build_canvas_diag({"task_result": parsed_res}),
+                            )
+
+                        return {
+                            "conversation_id": project_id,
+                            "canvas_project_id": project_id,
+                            "canvas_task_id": task_id,
+                            "engine": "canvas",
+                            "model": model,
+                            "mode": mode,
+                            "elapsed": elapsed,
+                            "heartbeats": polls,
+                            "text": "",
+                            "urls": urls,
+                            "image_urls": image_urls,
+                            "video_urls": video_urls,
+                            "thumbnail_urls": thumbnail_urls,
+                            "results": results,
+                            "token_usage": {
+                                "task_id": task_id,
+                                "trace_id": parsed_res.get("trace_id", ""),
+                                "engine": "canvas",
+                            },
+                        }
+
+                    # 失败 / 取消状态
+                    if (
+                        status_val not in (None, 0, 1, 2)
+                        or status_text in ("failed", "error", "cancelled", "timeout")
+                        or err_msg
+                        or err_code
+                    ):
+                        raw_res = item.get("taskResult")
+                        parsed_res = {}
+                        if isinstance(raw_res, dict):
+                            parsed_res = raw_res
+                        elif isinstance(raw_res, str) and raw_res.strip():
+                            try:
+                                parsed_res = json.loads(raw_res)
+                            except ValueError:
+                                parsed_res = {}
+                        reason = str(
+                            err_msg
+                            or parsed_res.get("error_message")
+                            or parsed_res.get("message")
+                            or err_code
+                            or f"画布生成失败 (status={status_val}, {status_text})"
+                        )
+                        is_q_full = _is_queue_full_text(reason)
+                        raise PavoUpstreamError(
+                            reason,
+                            status_code=429 if is_q_full else 502,
+                            retryable=True,
+                            code="upstream_queue_full" if is_q_full else "canvas_failed",
+                            details=_build_canvas_diag({"task_result": parsed_res}),
+                        )
+
+            wait_sec = min(effective_poll, max(0.1, deadline - time.monotonic()))
+            if cancel_event is not None:
+                try:
+                    await asyncio.wait_for(cancel_event.wait(), timeout=wait_sec)
+                    raise asyncio.CancelledError("任务已被取消")
+                except TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(wait_sec)
 
 
 async def test_account(

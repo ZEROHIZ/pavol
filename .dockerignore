@@ -16,6 +16,15 @@ data/
 *.sqlite
 *.sqlite3
 pavo_generate_*.py
+创建无限画布.py
+节点链接.py
+上传图片后的节点.py
+无限画布创建图片节点.py
+无限画布的响应.py
+无限画布请求图片.py
+无限画布上传图片.py
+task_id.py
+响应.json
 .DS_Store
 Thumbs.db
 .idea/

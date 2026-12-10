@@ -67,6 +67,7 @@ class AccountUpdate(BaseModel):
     max_concurrency: int | None = Field(default=None, ge=0, le=100)
     proxy_url: str | None = Field(default=None, max_length=512)
     conversation_id: str | None = Field(default=None, max_length=128)
+    canvas_project_id: str | None = Field(default=None, max_length=128)
 
 
 class AccountImportItem(BaseModel):
@@ -103,6 +104,10 @@ class AccountOut(BaseModel):
     proxy_url: str
     conversation_id: str = ""
     conversation_use_count: int = 0
+    canvas_project_id: str = ""
+    canvas_uuid: str = ""
+    canvas_version: int = 0
+    canvas_use_count: int = 0
     image_count: int
     video_count: int
     error_count: int
@@ -135,6 +140,7 @@ class SettingsOut(BaseModel):
 
     admin_username: str
     api_key: str
+    generation_engine: Literal["canvas", "chat"] = "canvas"
     default_account_concurrency: int
     conversation_max_uses: int = 30
     image_timeout: int
@@ -187,6 +193,7 @@ class ProxyTestResponse(BaseModel):
 class GenerationSettingsUpdateRequest(BaseModel):
     """更新生成与并发配置请求。"""
 
+    generation_engine: Literal["canvas", "chat"] = "canvas"
     default_account_concurrency: int = Field(..., ge=1, le=100)
     conversation_max_uses: int = Field(default=30, ge=0, le=10000)
     image_timeout: int = Field(..., ge=10, le=7200)

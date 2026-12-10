@@ -17,6 +17,7 @@
   let state = {
     stats: null,
     tokens: [],
+    generationEngine: 'canvas',
     defaultConcurrency: 3,
     conversationMaxUses: 30,
     loading: false,
@@ -48,6 +49,9 @@
       state.stats = statsRes || {};
       state.tokens = Array.isArray(tokensRes) ? tokensRes : (tokensRes?.items || tokensRes?.tokens || []);
       if (settingsRes) {
+        if (settingsRes.generation_engine) {
+          state.generationEngine = settingsRes.generation_engine === 'chat' ? 'chat' : 'canvas';
+        }
         if (settingsRes.default_account_concurrency != null) {
           state.defaultConcurrency = Number(settingsRes.default_account_concurrency) || 3;
         }
@@ -134,15 +138,18 @@
         const activeConc = acc.active_concurrency ?? acc.running_tasks ?? 0;
         const consecErr = Number(acc.consecutive_errors || 0);
         const errTitle = acc.last_error ? `title="${escapeHtml(acc.last_error)}"` : '';
-        const convId = String(acc.conversation_id || '');
-        const convUses = Number(acc.conversation_use_count || 0);
-        const convLimitText = state.conversationMaxUses > 0 ? `已用 ${convUses} / ${state.conversationMaxUses} 次` : `已用 ${convUses} 次`;
-        const convHtml = convId
-          ? `
-            <button type="button" class="badge badge-blue mono" style="cursor: pointer;" data-copy-conv="${escapeHtml(convId)}" title="点击复制完整画布 ID: ${escapeHtml(convId)}">${escapeHtml(convId.length > 14 ? `${convId.slice(0, 12)}...` : convId)}</button>
-            <div class="cell-sub mono">${escapeHtml(convLimitText)}</div>
-          `
-          : '<span class="text-faint" style="font-size: 12px;">首次自动创建</span>';
+        const canvasId = String(acc.canvas_project_id || '');
+        const canvasUses = Number(acc.canvas_use_count || 0);
+        const canvasLimitText = state.conversationMaxUses > 0 ? `已用 ${canvasUses} / ${state.conversationMaxUses} 次` : `已用 ${canvasUses} 次`;
+        const convHtml =
+          state.generationEngine === 'chat'
+            ? '<span class="text-faint" style="font-size: 12px;">会话模式 (每次新建)</span>'
+            : canvasId
+              ? `
+                <button type="button" class="badge badge-blue mono" style="cursor: pointer;" data-copy-conv="${escapeHtml(canvasId)}" title="点击复制完整画布项目 ID: ${escapeHtml(canvasId)}">${escapeHtml(canvasId.length > 14 ? `${canvasId.slice(0, 12)}...` : canvasId)}</button>
+                <div class="cell-sub mono">${escapeHtml(canvasLimitText)}</div>
+              `
+              : '<span class="text-faint" style="font-size: 12px;">首次自动创建</span>';
 
         return `
           <tr data-id="${acc.id}">
@@ -243,8 +250,8 @@
             </div>
           </div>
           <div class="form-group">
-            <label class="form-label" for="tm-conv-id">无限画布 ID (conversation_id，选填)</label>
-            <input id="tm-conv-id" type="text" class="form-control mono" placeholder="留空则首次生成时自动创建并长期沿用；清空保存可重置画布" value="${escapeHtml(acc?.conversation_id || '')}" />
+            <label class="form-label" for="tm-conv-id">无限画布项目 ID (canvas_project_id，选填)</label>
+            <input id="tm-conv-id" type="text" class="form-control mono" placeholder="留空则首次生成时自动创建并沿用；清空保存可重置画布" value="${escapeHtml(acc?.canvas_project_id || '')}" />
           </div>
           <div class="form-group" style="margin-top: 6px;">
             <label class="checkbox-row">
@@ -291,7 +298,7 @@
           };
           if (isEdit) {
             payload.max_concurrency = concNum !== null ? concNum : 0;
-            payload.conversation_id = convId;
+            payload.canvas_project_id = convId;
           } else {
             if (concNum !== null) payload.max_concurrency = concNum;
             if (convId) payload.conversation_id = convId;

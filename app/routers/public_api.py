@@ -286,6 +286,7 @@ async def upload_file(
     data = await file.read()
     main_proxy, media_proxy = pavo_client.resolve_proxy_urls(acc.get("proxy_url", ""))
     try:
+        purpose = pavo_client.resolve_upload_purpose(file.filename or "upload.bin", file.content_type)
         res = await pavo_client.upload_media_bytes(
             token=acc["token"],
             data=data,
@@ -293,6 +294,7 @@ async def upload_file(
             content_type=file.content_type,
             proxy_url=main_proxy,
             media_proxy_url=media_proxy,
+            purpose=purpose,
         )
     except PavoUpstreamError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc

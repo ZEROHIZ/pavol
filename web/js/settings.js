@@ -130,10 +130,17 @@
           <div class="card-header">
             <div>
               <h3 class="card-title">生成与并发配置</h3>
-              <p class="card-desc">控制单账号默认并发、各类任务超时与自动重试次数</p>
+              <p class="card-desc">切换生成引擎模式，控制单账号默认并发、超时与重试次数</p>
             </div>
           </div>
           <div class="card-body">
+            <div class="form-group" style="margin-bottom: 12px;">
+              <label class="form-label" for="set-generation-engine">生成引擎模式</label>
+              <select id="set-generation-engine" class="form-select">
+                <option value="canvas" ${(s.generation_engine || 'canvas') === 'canvas' ? 'selected' : ''}>无限画布模式 (canvas · 推荐，短轮询真并发)</option>
+                <option value="chat" ${s.generation_engine === 'chat' ? 'selected' : ''}>会话模式 (chat · 每次独立新建会话)</option>
+              </select>
+            </div>
             <div class="form-row">
               <div class="form-group">
                 <label class="form-label" for="set-default-conc">单账号默认并发上限</label>
@@ -161,8 +168,22 @@
               </div>
               <div class="form-group">
                 <label class="form-label" for="set-conv-max-uses">单画布最大复用次数</label>
-                <input id="set-conv-max-uses" type="number" min="0" max="10000" class="form-control" value="${escapeHtml(s.conversation_max_uses ?? 30)}" />
-                <div class="form-hint">累计达到此次数后自动更换新画布（默认 30，填 0 为永久沿用）。</div>
+                <input
+                  id="set-conv-max-uses"
+                  type="number"
+                  min="0"
+                  max="10000"
+                  class="form-control"
+                  value="${escapeHtml(s.generation_engine === 'chat' ? 1 : (s.conversation_max_uses ?? 30))}"
+                  ${s.generation_engine === 'chat' ? 'disabled' : ''}
+                />
+                <div class="form-hint" id="set-conv-max-uses-hint">
+                  ${
+                    s.generation_engine === 'chat'
+                      ? '会话模式下每次请求固定新建独立会话（默认 1）。'
+                      : '无限画布模式下达到此次数后自动新建画布（默认 30，填 0 为永久沿用）。'
+                  }
+                </div>
               </div>
             </div>
           </div>
@@ -359,15 +380,41 @@
       }
     });
 
+    containerEl.querySelector('#set-generation-engine')?.addEventListener('change', (e) => {
+      const engine = e.target.value === 'chat' ? 'chat' : 'canvas';
+      const maxInput = containerEl.querySelector('#set-conv-max-uses');
+      const hintEl = containerEl.querySelector('#set-conv-max-uses-hint');
+      if (maxInput) {
+        if (engine === 'chat') {
+          maxInput.value = '1';
+          maxInput.disabled = true;
+        } else {
+          maxInput.disabled = false;
+          maxInput.value = String(settingsData.conversation_max_uses ?? 30);
+        }
+      }
+      if (hintEl) {
+        hintEl.textContent =
+          engine === 'chat'
+            ? '会话模式下每次请求固定新建独立会话（默认 1）。'
+            : '无限画布模式下达到此次数后自动新建画布（默认 30，填 0 为永久沿用）。';
+      }
+    });
+
     containerEl.querySelector('#btn-save-generation')?.addEventListener('click', async (e) => {
       const btn = e.currentTarget;
-      const convMaxRaw = containerEl.querySelector('#set-conv-max-uses').value.trim();
-      const convMaxUses = convMaxRaw === '' ? 30 : Number(convMaxRaw);
-      if (Number.isNaN(convMaxUses) || convMaxUses < 0 || convMaxUses > 10000) {
-        toast('单画布最大复用次数需在 0 ~ 10000 之间', 'warning');
-        return;
+      const engine = containerEl.querySelector('#set-generation-engine')?.value === 'chat' ? 'chat' : 'canvas';
+      let convMaxUses = Number(settingsData.conversation_max_uses ?? 30);
+      if (engine === 'canvas') {
+        const convMaxRaw = containerEl.querySelector('#set-conv-max-uses').value.trim();
+        convMaxUses = convMaxRaw === '' ? 30 : Number(convMaxRaw);
+        if (Number.isNaN(convMaxUses) || convMaxUses < 0 || convMaxUses > 10000) {
+          toast('单画布最大复用次数需在 0 ~ 10000 之间', 'warning');
+          return;
+        }
       }
       const payload = {
+        generation_engine: engine,
         default_account_concurrency: Number(containerEl.querySelector('#set-default-conc').value) || 3,
         conversation_max_uses: convMaxUses,
         image_timeout: Number(containerEl.querySelector('#set-image-timeout').value) || 300,

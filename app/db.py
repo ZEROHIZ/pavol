@@ -23,6 +23,7 @@ _LOCK = threading.RLock()
 _CONN: sqlite3.Connection | None = None
 
 DEFAULT_SETTINGS_BASE: dict[str, str] = {
+    "generation_engine": "canvas",
     "default_account_concurrency": "3",
     "conversation_max_uses": "30",
     "image_timeout": "300",
@@ -92,6 +93,10 @@ def init_db() -> None:
                 proxy_url TEXT NOT NULL DEFAULT '',
                 conversation_id TEXT NOT NULL DEFAULT '',
                 conversation_use_count INTEGER NOT NULL DEFAULT 0,
+                canvas_project_id TEXT NOT NULL DEFAULT '',
+                canvas_uuid TEXT NOT NULL DEFAULT '',
+                canvas_version INTEGER NOT NULL DEFAULT 0,
+                canvas_use_count INTEGER NOT NULL DEFAULT 0,
                 image_count INTEGER NOT NULL DEFAULT 0,
                 video_count INTEGER NOT NULL DEFAULT 0,
                 error_count INTEGER NOT NULL DEFAULT 0,
@@ -153,6 +158,14 @@ def init_db() -> None:
             conn.execute(
                 "ALTER TABLE accounts ADD COLUMN conversation_use_count INTEGER NOT NULL DEFAULT 0"
             )
+        for col_name, col_def in (
+            ("canvas_project_id", "TEXT NOT NULL DEFAULT ''"),
+            ("canvas_uuid", "TEXT NOT NULL DEFAULT ''"),
+            ("canvas_version", "INTEGER NOT NULL DEFAULT 0"),
+            ("canvas_use_count", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if col_name not in acct_cols:
+                conn.execute(f"ALTER TABLE accounts ADD COLUMN {col_name} {col_def}")
 
         defaults = dict(DEFAULT_SETTINGS_BASE)
         defaults["admin_username"] = config.ADMIN_USER
@@ -190,6 +203,10 @@ def _row_to_account(row: sqlite3.Row) -> dict[str, Any]:
     data["token_masked"] = mask_token(data.get("token", ""))
     data["conversation_id"] = str(data.get("conversation_id") or "")
     data["conversation_use_count"] = int(data.get("conversation_use_count") or 0)
+    data["canvas_project_id"] = str(data.get("canvas_project_id") or "")
+    data["canvas_uuid"] = str(data.get("canvas_uuid") or "")
+    data["canvas_version"] = int(data.get("canvas_version") or 0)
+    data["canvas_use_count"] = int(data.get("canvas_use_count") or 0)
     return data
 
 
@@ -294,9 +311,15 @@ def update_account(account_id: int, **fields: Any) -> dict[str, Any] | None:
             updates["token"] = clean_token
             updates["jwt_sub"] = meta["sub"]
             updates["jwt_exp"] = int(meta["exp"])
-            # 若更换为不同用户的 Token 且未显式指定新画布 ID，自动清空旧画布 ID 防止跨账号串用
-            if str(meta["sub"] or "") != str(existing["jwt_sub"] or "") and "conversation_id" not in fields:
-                updates["conversation_id"] = ""
+            # 若更换为不同用户的 Token 且未显式指定新画布 ID，自动清空旧会话/画布 ID 防止跨账号串用
+            if str(meta["sub"] or "") != str(existing["jwt_sub"] or ""):
+                if "conversation_id" not in fields:
+                    updates["conversation_id"] = ""
+                if "canvas_project_id" not in fields:
+                    updates["canvas_project_id"] = ""
+                    updates["canvas_uuid"] = ""
+                    updates["canvas_version"] = 0
+                    updates["canvas_use_count"] = 0
         if "enabled" in fields and fields["enabled"] is not None:
             updates["enabled"] = 1 if bool(fields["enabled"]) else 0
             if fields["enabled"]:
@@ -316,6 +339,22 @@ def update_account(account_id: int, **fields: Any) -> dict[str, Any] | None:
             updates["conversation_use_count"] = max(0, int(fields["conversation_use_count"]))
         if "token" in fields and updates.get("conversation_id") == "" and "conversation_use_count" not in fields:
             updates["conversation_use_count"] = 0
+        if "canvas_project_id" in fields and fields["canvas_project_id"] is not None:
+            new_pid = str(fields["canvas_project_id"]).strip()
+            updates["canvas_project_id"] = new_pid
+            if new_pid != str(existing["canvas_project_id"] or ""):
+                if "canvas_uuid" not in fields:
+                    updates["canvas_uuid"] = ""
+                if "canvas_version" not in fields:
+                    updates["canvas_version"] = 0
+                if "canvas_use_count" not in fields:
+                    updates["canvas_use_count"] = 0
+        if "canvas_uuid" in fields and fields["canvas_uuid"] is not None:
+            updates["canvas_uuid"] = str(fields["canvas_uuid"]).strip()
+        if "canvas_version" in fields and fields["canvas_version"] is not None:
+            updates["canvas_version"] = max(0, int(fields["canvas_version"]))
+        if "canvas_use_count" in fields and fields["canvas_use_count"] is not None:
+            updates["canvas_use_count"] = max(0, int(fields["canvas_use_count"]))
         if "last_error" in fields and fields["last_error"] is not None:
             updates["last_error"] = str(fields["last_error"])
 
