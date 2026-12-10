@@ -451,6 +451,18 @@ class TaskScheduler:
             self._conv_locks[account_id] = lock
         return lock
 
+    @staticmethod
+    def _extract_raw_media_urls(items: list[Any] | None) -> list[str]:
+        urls: list[str] = []
+        for item in items or []:
+            if isinstance(item, str):
+                urls.append(item.strip())
+            elif isinstance(item, dict):
+                urls.append(str(item.get("url") or "").strip())
+            else:
+                urls.append("")
+        return urls
+
     async def _submit_canvas_locked(
         self,
         task: QueueTask,
@@ -458,6 +470,8 @@ class TaskScheduler:
         main_proxy: str | None,
         resolved_images: list[dict[str, Any]],
         resolved_audios: list[dict[str, Any]],
+        raw_image_urls: list[str] | None = None,
+        raw_audio_urls: list[str] | None = None,
     ) -> tuple[str, str]:
         """在账号锁内完成画布项目获取/新建、/nodes/batch 写图与 /generation/create 提交，随后立刻放锁以便并发轮询。"""
         acc_id = int(account["id"])
@@ -507,6 +521,8 @@ class TaskScheduler:
                     audios=resolved_audios,
                     creative_prompt_json=task.params.get("creative_prompt_json"),
                     slot_index=use_count,
+                    raw_image_urls=raw_image_urls,
+                    raw_audio_urls=raw_audio_urls,
                 )
 
                 try:
@@ -612,6 +628,8 @@ class TaskScheduler:
 
         images_input = task.params.get("images")
         audios_input = task.params.get("audios")
+        raw_image_urls = self._extract_raw_media_urls(images_input)
+        raw_audio_urls = self._extract_raw_media_urls(audios_input)
 
         resolved_images: list[dict[str, Any]] = []
         resolved_audios: list[dict[str, Any]] = []
@@ -695,6 +713,8 @@ class TaskScheduler:
                 main_proxy=main_proxy,
                 resolved_images=resolved_images,
                 resolved_audios=resolved_audios,
+                raw_image_urls=raw_image_urls,
+                raw_audio_urls=raw_audio_urls,
             )
             task.stage = "generating"
             task.progress = max(task.progress, 20)
@@ -762,6 +782,8 @@ class TaskScheduler:
                 images=resolved_images,
                 audios=resolved_audios,
                 creative_prompt_json=task.params.get("creative_prompt_json"),
+                raw_image_urls=raw_image_urls,
+                raw_audio_urls=raw_audio_urls,
             )
         else:
             payload = pavo_client.build_image_payload(

@@ -515,19 +515,150 @@ def build_image_payload(
     return payload
 
 
-def _build_omni_creative_prompt(
+def _media_file_stem(item: dict[str, Any], fallback: str) -> str:
+    """从媒体 meta_data 中提取不含扩展名的 fileName。"""
+    fname = str((item.get("meta_data") or {}).get("original_filename") or fallback)
+    return os.path.splitext(fname)[0] or fname
+
+
+def _normalize_creative_prompt_blocks(
+    creative_prompt_json: str | None,
     prompt: str,
     images: list[dict[str, Any]],
     audios: list[dict[str, Any]],
-) -> str:
-    """构造 omni_to_video 模式的 creative_prompt_json 块数组。"""
-    blocks: list[dict[str, Any]] = []
-    for idx, img in enumerate(images, start=1):
-        blocks.append({"type": "image", "url": img["url"], "source_index": idx})
-    blocks.append({"type": "text", "content": prompt})
-    for aud in audios:
-        blocks.append({"type": "audio", "url": aud["url"]})
-    return json.dumps(blocks, ensure_ascii=False)
+    *,
+    for_canvas: bool,
+    raw_image_urls: list[str] | None = None,
+    raw_audio_urls: list[str] | None = None,
+    audio_source_offset: int = 0,
+) -> list[dict[str, Any]]:
+    """统一解析并规范化 omni_to_video 的多模态穿插块数组（兼容画布与会话双引擎）。"""
+    parsed_blocks: list[dict[str, Any]] | None = None
+    if creative_prompt_json and isinstance(creative_prompt_json, str):
+        try:
+            raw_blocks = json.loads(creative_prompt_json)
+            if isinstance(raw_blocks, list) and any(isinstance(b, dict) for b in raw_blocks):
+                parsed_blocks = [b for b in raw_blocks if isinstance(b, dict)]
+        except ValueError:
+            parsed_blocks = None
+
+    if parsed_blocks is None:
+        blocks: list[dict[str, Any]] = []
+        for idx, img in enumerate(images, start=1):
+            blk: dict[str, Any] = {"type": "image", "url": img["url"], "source_index": idx}
+            if for_canvas:
+                blk["fileName"] = _media_file_stem(img, f"image_{idx}")
+            blocks.append(blk)
+        blocks.append({"type": "text", "content": prompt})
+        for idx, aud in enumerate(audios, start=1):
+            if for_canvas:
+                blocks.append(
+                    {
+                        "type": "audio",
+                        "url": aud["url"],
+                        "source_index": audio_source_offset + idx,
+                        "fileName": _media_file_stem(aud, f"audio_{idx}"),
+                    }
+                )
+            else:
+                blocks.append({"type": "audio", "url": aud["url"]})
+        return blocks
+
+    raw_image_map: dict[str, int] = {}
+    for k, u in enumerate(raw_image_urls or []):
+        su = (u or "").strip()
+        if su and su not in raw_image_map:
+            raw_image_map[su] = k
+    resolved_image_map = {str(img.get("url") or "").strip(): k for k, img in enumerate(images) if img.get("url")}
+
+    raw_audio_map: dict[str, int] = {}
+    for k, u in enumerate(raw_audio_urls or []):
+        su = (u or "").strip()
+        if su and su not in raw_audio_map:
+            raw_audio_map[su] = k
+    resolved_audio_map = {str(aud.get("url") or "").strip(): k for k, aud in enumerate(audios) if aud.get("url")}
+
+    img_cursor = 0
+    aud_cursor = 0
+    normalized: list[dict[str, Any]] = []
+
+    for block in parsed_blocks:
+        btype = str(block.get("type") or "").strip()
+        if btype == "image":
+            raw_url = str(block.get("url") or "").strip()
+            k: int | None = raw_image_map.get(raw_url)
+            if k is None:
+                k = resolved_image_map.get(raw_url)
+            if k is None:
+                src_idx = block.get("source_index")
+                if not isinstance(src_idx, bool) and src_idx is not None:
+                    try:
+                        idx_val = int(src_idx)
+                        if 1 <= idx_val <= len(images):
+                            k = idx_val - 1
+                    except (TypeError, ValueError):
+                        pass
+            if k is None and not raw_url and img_cursor < len(images):
+                k = img_cursor
+                img_cursor += 1
+
+            if k is not None and 0 <= k < len(images):
+                img = images[k]
+                out = dict(block)
+                out["type"] = "image"
+                out["url"] = img["url"]
+                out["source_index"] = k + 1
+                if for_canvas and not out.get("fileName"):
+                    out["fileName"] = _media_file_stem(img, f"image_{k + 1}")
+                normalized.append(out)
+            else:
+                out = dict(block)
+                if for_canvas and not out.get("fileName") and raw_url:
+                    stem = os.path.splitext(os.path.basename(urlparse(raw_url).path) or "image")[0]
+                    out["fileName"] = stem or "image"
+                normalized.append(out)
+        elif btype == "audio":
+            raw_url = str(block.get("url") or "").strip()
+            k = raw_audio_map.get(raw_url)
+            if k is None:
+                k = resolved_audio_map.get(raw_url)
+            if k is None:
+                src_idx = block.get("source_index")
+                if not isinstance(src_idx, bool) and src_idx is not None:
+                    try:
+                        idx_val = int(src_idx)
+                        if 1 <= idx_val <= len(audios):
+                            k = idx_val - 1
+                        elif audio_source_offset > 0 and audio_source_offset < idx_val <= audio_source_offset + len(audios):
+                            k = idx_val - audio_source_offset - 1
+                    except (TypeError, ValueError):
+                        pass
+            if k is None and not raw_url and aud_cursor < len(audios):
+                k = aud_cursor
+                aud_cursor += 1
+
+            if k is not None and 0 <= k < len(audios):
+                aud = audios[k]
+                if for_canvas:
+                    out = dict(block)
+                    out["type"] = "audio"
+                    out["url"] = aud["url"]
+                    out["source_index"] = audio_source_offset + k + 1
+                    if not out.get("fileName"):
+                        out["fileName"] = _media_file_stem(aud, f"audio_{k + 1}")
+                    normalized.append(out)
+                else:
+                    normalized.append({"type": "audio", "url": aud["url"]})
+            else:
+                out = dict(block)
+                if for_canvas and not out.get("fileName") and raw_url:
+                    stem = os.path.splitext(os.path.basename(urlparse(raw_url).path) or "audio")[0]
+                    out["fileName"] = stem or "audio"
+                normalized.append(out)
+        else:
+            normalized.append(dict(block))
+
+    return normalized
 
 
 def build_video_payload(
@@ -541,6 +672,8 @@ def build_video_payload(
     images: list[dict[str, Any]] | None = None,
     audios: list[dict[str, Any]] | None = None,
     creative_prompt_json: str | None = None,
+    raw_image_urls: list[str] | None = None,
+    raw_audio_urls: list[str] | None = None,
 ) -> dict[str, Any]:
     """构造 agnes-video-new-flash 视频请求体，严格区分 omni_to_video 与 frames_to_video。"""
     norm_images = images or []
@@ -567,10 +700,17 @@ def build_video_payload(
             payload["images"] = norm_images
         if norm_audios:
             payload["audios"] = norm_audios
-        payload["creative_prompt_json"] = (
-            creative_prompt_json
-            if creative_prompt_json is not None
-            else _build_omni_creative_prompt(prompt, norm_images, norm_audios)
+        payload["creative_prompt_json"] = json.dumps(
+            _normalize_creative_prompt_blocks(
+                creative_prompt_json,
+                prompt,
+                norm_images,
+                norm_audios,
+                for_canvas=False,
+                raw_image_urls=raw_image_urls,
+                raw_audio_urls=raw_audio_urls,
+            ),
+            ensure_ascii=False,
         )
 
     return payload
@@ -1035,6 +1175,8 @@ def build_canvas_batch_payload(
     audios: list[dict[str, Any]] | None = None,
     creative_prompt_json: str | None = None,
     slot_index: int = 0,
+    raw_image_urls: list[str] | None = None,
+    raw_audio_urls: list[str] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """构造单次 /nodes/batch 请求体（同时创建上传素材节点、生成节点及连线），返回 (gen_node_key, payload)。"""
     is_video = operation_type == "video"
@@ -1050,23 +1192,7 @@ def build_canvas_batch_payload(
     base_y = 40 + max(0, int(slot_index)) * 642
     upload_idx = 0
 
-    # 音频节点
-    audio_keys: list[str] = []
-    for aud in norm_audios:
-        akey, anode = _make_upload_node(aud, "audio", gen_node_key, upload_idx, base_y=base_y)
-        upload_idx += 1
-        create_nodes.append(anode)
-        audio_keys.append(akey)
-        source_keys.append(akey)
-        connections_create.append(
-            {
-                "connection_id": f"e-audio-{gen_type}-{uuid.uuid4().hex[:6]}",
-                "source": akey,
-                "target": gen_node_key,
-            }
-        )
-
-    # 图片节点
+    # 先创建图片节点，再创建音频节点，使 source 中序号与 images(1..N)、audios(N+1..N+M) 对齐
     image_keys: list[str] = []
     for img in norm_images:
         ikey, inode = _make_upload_node(img, "image", gen_node_key, upload_idx, base_y=base_y)
@@ -1082,6 +1208,21 @@ def build_canvas_batch_payload(
             }
         )
 
+    audio_keys: list[str] = []
+    for aud in norm_audios:
+        akey, anode = _make_upload_node(aud, "audio", gen_node_key, upload_idx, base_y=base_y)
+        upload_idx += 1
+        create_nodes.append(anode)
+        audio_keys.append(akey)
+        source_keys.append(akey)
+        connections_create.append(
+            {
+                "connection_id": f"e-audio-{gen_type}-{uuid.uuid4().hex[:6]}",
+                "source": akey,
+                "target": gen_node_key,
+            }
+        )
+
     if is_video:
         if mode == "frames_to_video":
             if not norm_images:
@@ -1090,40 +1231,16 @@ def build_canvas_batch_payload(
             prompt_blocks: list[dict[str, Any]] = [{"type": "text", "content": prompt}]
         else:
             video_mode = "reference_image" if (norm_images or norm_audios) else "text_to_video"
-            parsed_blocks: list[dict[str, Any]] | None = None
-            if creative_prompt_json:
-                try:
-                    raw_blocks = json.loads(creative_prompt_json)
-                    if isinstance(raw_blocks, list) and raw_blocks:
-                        parsed_blocks = raw_blocks
-                except ValueError:
-                    parsed_blocks = None
-
-            if parsed_blocks is not None:
-                prompt_blocks = parsed_blocks
-            else:
-                prompt_blocks = []
-                for idx, img in enumerate(norm_images, start=1):
-                    fname = str((img.get("meta_data") or {}).get("original_filename") or f"image_{idx}")
-                    prompt_blocks.append(
-                        {
-                            "type": "image",
-                            "url": img["url"],
-                            "source_index": idx,
-                            "fileName": os.path.splitext(fname)[0] or fname,
-                        }
-                    )
-                prompt_blocks.append({"type": "text", "content": prompt})
-                for idx, aud in enumerate(norm_audios, start=1):
-                    fname = str((aud.get("meta_data") or {}).get("original_filename") or f"audio_{idx}")
-                    prompt_blocks.append(
-                        {
-                            "type": "audio",
-                            "url": aud["url"],
-                            "source_index": idx,
-                            "fileName": os.path.splitext(fname)[0] or fname,
-                        }
-                    )
+            prompt_blocks = _normalize_creative_prompt_blocks(
+                creative_prompt_json,
+                prompt,
+                norm_images,
+                norm_audios,
+                for_canvas=True,
+                raw_image_urls=raw_image_urls,
+                raw_audio_urls=raw_audio_urls,
+                audio_source_offset=len(norm_images),
+            )
 
         gen_name = "视频节点"
         gen_data: dict[str, Any] = {

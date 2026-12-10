@@ -2,8 +2,8 @@
  * Pavo2API 接口说明页面模块 (window.PavoPages.docs)
  * 核心职责：
  * 1. 提供左侧吸顶目录导航与滚动联动高亮（不改动 URL hash，避免与顶层 Tab 路由冲突）；
- * 2. 动态展示当前 Base URL 与真实 API Key（默认脱敏可切换明文与一键复制）及并发/长连接说明；
- * 3. 详尽说明参考图片 (images)、参考音频 (audios) 的三种传参格式及 omni_to_video 模式的 creative_prompt_json 结构规范；
+ * 2. 动态展示当前 Base URL、真实 API Key、双引擎模式（无限画布 canvas / 对话 chat）与并发/长连接说明；
+ * 3. 详尽说明参考图片 (images)、参考音频 (audios) 格式、/v1/files/upload 用途及 omni_to_video 模式的 creative_prompt_json 穿插 @ 规范；
  * 4. 分组展示 Pavo 原生 API 与 OpenAI 兼容 API（含参数表、响应示例、多语言切换复制代码框）与错误码表。
  */
 (function (global) {
@@ -48,16 +48,19 @@
           ['images', 'array', '否', 'null', '参考图片列表，每项支持 URL、data:image/...;base64 或 /v1/files/upload 返回的 {url, meta_data}'],
           ['stream', 'boolean', '否', 'false', '是否以 SSE 流式返回排队、心跳与最终结果'],
           ['account_id', 'integer', '否', 'null', '指定执行的账号 ID，留空则按调度策略自动分配'],
-          ['conversation_id', 'string', '否', 'null', '可选复用已有上游会话 ID'],
+          ['conversation_id', 'string', '否', 'null', '仅在系统切为对话模式 (chat) 时生效；无限画布模式 (canvas) 自动按账号复用与轮换画布'],
         ],
         responseExample: JSON.stringify(
           {
             task_id: 'task_9a8b7c6d5e4f3a2b',
             status: 'completed',
+            engine: 'canvas',
             model: 'agnes-image',
-            conversation_id: 'conv_123456',
+            conversation_id: 'cvs_123456',
+            canvas_project_id: 'cvs_123456',
+            canvas_task_id: 'canvas-image-389200390920640768-75999775',
             elapsed: 8.42,
-            heartbeats: 2,
+            heartbeats: 4,
             text: '',
             urls: ['https://cdn.example.com/generated/image_1.png'],
             image_urls: ['https://cdn.example.com/generated/image_1.png'],
@@ -127,17 +130,21 @@ console.log(await res.json());`,
           ['sound', 'boolean', '否', 'true', '是否生成伴随音频'],
           ['images', 'array', '条件必填', 'null', 'frames_to_video 必填（[首帧, 尾帧(可选)]）；omni_to_video 可选参考图（最多 5 张）。支持 URL、data:base64 或 {url, meta_data}'],
           ['audios', 'array', '否', 'null', '仅 omni_to_video 支持：最多 3 段，每段最短 2 秒，总时长最长 12 秒（多段合计不超过 12 秒）；支持 URL、data:audio/...;base64 或 /v1/files/upload 返回对象'],
-          ['creative_prompt_json', 'string', '否', 'null', '仅 omni_to_video 有效：JSON 块数组字符串（见上方规范）。留空时后端自动按 [images(source_index=1..N), text, audios] 组装'],
+          ['creative_prompt_json', 'string', '否', 'null', '仅 omni_to_video 有效：多模态穿插 @ 块数组 JSON 字符串；推荐直接按 source_index（1 起）或匹配 images/audios 的 URL 编写，网关会在 canvas 与 chat 模式下自动绑定已上传 COS URL 并补全画布字段'],
+          ['conversation_id', 'string', '否', 'null', '仅对话模式 (chat) 生效；无限画布模式 (canvas) 自动复用与整理画布'],
           ['stream', 'boolean', '否', 'false', '是否返回 SSE 流（含 `: ping` 心跳保活）'],
         ],
         responseExample: JSON.stringify(
           {
             task_id: 'task_1f2e3d4c5b6a7980',
             status: 'completed',
+            engine: 'canvas',
             model: 'agnes-video-new-flash',
-            conversation_id: 'conv_654321',
+            conversation_id: 'cvs_654321',
+            canvas_project_id: 'cvs_654321',
+            canvas_task_id: 'canvas-video-389205103133089984-ae531472',
             elapsed: 64.15,
-            heartbeats: 12,
+            heartbeats: 32,
             urls: ['https://cdn.example.com/generated/video_1.mp4'],
             video_urls: ['https://cdn.example.com/generated/video_1.mp4'],
             thumbnail_urls: ['https://cdn.example.com/generated/thumb_1.jpg'],
@@ -162,19 +169,22 @@ console.log(await res.json());`,
   }'`,
           python: `import json, requests
 
-# omni_to_video 若不传 creative_prompt_json，后端会自动按 images -> text -> audios 组装；
-# 若需在文本中自定义图片/音频穿插顺序，可手动序列化 creative_prompt_json：
+# omni_to_video 若不传 creative_prompt_json，后端会自动按 [images, text, audios] 组装；
+# 若需在文本中自定义 @图 / @音 穿插顺序，只需按 images/audios 顺序传入 source_index（从 1 开始）
+# 或填写对应原 URL，网关会自动绑定上传后的 COS URL（canvas 与 chat 模式通用，无需提前手动上传）：
 creative_blocks = json.dumps([
-    {"type": "image", "url": "https://example.com/cat.jpg", "source_index": 1},
-    {"type": "text", "content": "橘猫随背景音乐节奏在霓虹街头跳舞"},
-    {"type": "audio", "url": "https://example.com/bgm.mp3"},
+    {"type": "text", "content": "让画面主角 "},
+    {"type": "image", "source_index": 1},
+    {"type": "text", "content": " 配合背景音乐 "},
+    {"type": "audio", "source_index": 1},
+    {"type": "text", "content": " 的节奏在霓虹街头跳舞"},
 ], ensure_ascii=False)
 
 resp = requests.post(
     "${baseUrl}/v1/videos/generate",
     headers={"Authorization": "Bearer ${k}"},
     json={
-        "prompt": "橘猫随背景音乐节奏在霓虹街头跳舞",
+        "prompt": "让画面主角配合背景音乐的节奏在霓虹街头跳舞",
         "mode": "omni_to_video",
         "ratio": "16:9",
         "duration": 5,
@@ -189,9 +199,11 @@ resp = requests.post(
 )
 print(resp.json())`,
           javascript: `const creativePromptJson = JSON.stringify([
-  { type: "image", url: "https://example.com/cat.jpg", source_index: 1 },
-  { type: "text", content: "橘猫随背景音乐节奏在霓虹街头跳舞" },
-  { type: "audio", url: "https://example.com/bgm.mp3" },
+  { type: "text", content: "让画面主角 " },
+  { type: "image", source_index: 1 },
+  { type: "text", content: " 配合背景音乐 " },
+  { type: "audio", source_index: 1 },
+  { type: "text", content: " 的节奏在霓虹街头跳舞" },
 ]);
 
 const res = await fetch("${baseUrl}/v1/videos/generate", {
@@ -201,7 +213,7 @@ const res = await fetch("${baseUrl}/v1/videos/generate", {
     "Content-Type": "application/json",
   },
   body: JSON.stringify({
-    prompt: "橘猫随背景音乐节奏在霓虹街头跳舞",
+    prompt: "让画面主角配合背景音乐的节奏在霓虹街头跳舞",
     mode: "omni_to_video",
     ratio: "16:9",
     duration: 5,
@@ -318,18 +330,18 @@ while (true) {
         method: 'POST',
         path: '/v1/files/upload',
         title: '媒体文件上传接口',
-        desc: '通过 multipart/form-data 上传本地图片或音频到 Pavo 存储，返回可直接复用于 images/audios 参数的 { url, meta_data }。',
+        desc: '通过 multipart/form-data 上传本地图片或音频到 Pavo 存储，返回可直接复用于 images/audios 参数的 { url, meta_data }。meta_data.purpose 会按当前引擎自动匹配（无限画布默认 ugc_image / ugc_audio；对话模式为 chat_attachment）。',
         params: [
           ['file', 'file (FormData)', '是', '-', '二进制图片或音频文件（如 jpg/png/webp/mp3/wav）'],
           ['account_id', 'integer (Form)', '否', 'null', '可选指定用于上传的账号 ID'],
         ],
         responseExample: JSON.stringify(
           {
-            url: 'https://cdn.pavo.example/uploads/sample.jpg',
+            url: 'https://cos-aigc-default.agnes-ai.space/pixa/ugc_image/.../sample.jpg',
             meta_data: {
               original_filename: 'sample.jpg',
               content_type: 'image/jpeg',
-              purpose: 'chat_attachment',
+              purpose: 'ugc_image',
             },
           },
           null,
@@ -535,11 +547,11 @@ console.log(await res.json());`,
           'https://example.com/ref-1.jpg',
           'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAA...',
           {
-            url: 'https://cos-aigc-default.agnes-ai.space/.../ref.jpg',
+            url: 'https://cos-aigc-default.agnes-ai.space/pixa/ugc_image/.../ref.jpg',
             meta_data: {
               original_filename: 'ref.jpg',
               content_type: 'image/jpeg',
-              purpose: 'chat_attachment',
+              purpose: 'ugc_image',
             },
           },
         ],
@@ -547,11 +559,11 @@ console.log(await res.json());`,
           'https://example.com/bgm.mp3',
           'data:audio/mpeg;base64,//uQxAAA...',
           {
-            url: 'https://cos-aigc-default.agnes-ai.space/.../bgm.mp3',
+            url: 'https://cos-aigc-default.agnes-ai.space/pixa/ugc_audio/.../bgm.mp3',
             meta_data: {
               original_filename: 'bgm.mp3',
               content_type: 'audio/mpeg',
-              purpose: 'chat_attachment',
+              purpose: 'ugc_audio',
             },
           },
         ],
@@ -561,15 +573,18 @@ console.log(await res.json());`,
     );
 
     const creativePromptBlocks = [
-      { type: 'image', url: 'https://cos-aigc-default.agnes-ai.space/.../cat.jpg', source_index: 1 },
-      { type: 'image', url: 'https://cos-aigc-default.agnes-ai.space/.../stage.jpg', source_index: 2 },
-      { type: 'text', content: '参考图1中的橘猫站在参考图2的舞台上，配合背景音乐节拍起舞' },
-      { type: 'audio', url: 'https://cos-aigc-default.agnes-ai.space/.../bgm.mp3' },
+      { type: 'text', content: '让 ' },
+      { type: 'image', source_index: 1 },
+      { type: 'text', content: ' 中的橘猫站在 ' },
+      { type: 'image', source_index: 2 },
+      { type: 'text', content: ' 的舞台上，跟随 ' },
+      { type: 'audio', source_index: 1 },
+      { type: 'text', content: ' 的节拍起舞' },
     ];
 
     const creativeRequestJson = JSON.stringify(
       {
-        prompt: '参考图1中的橘猫站在参考图2的舞台上，配合背景音乐节拍起舞',
+        prompt: '让图1中的橘猫站在图2的舞台上，跟随音频1的节拍起舞',
         mode: 'omni_to_video',
         duration: 5,
         ratio: '9:16',
@@ -837,10 +852,10 @@ console.log(await res.json());`,
             <div class="card-body">
               <div class="cards-grid-2">
                 <div class="alert-box alert-info-box" style="margin-bottom: 0;">
-                  <strong>单账号并发 3 与 FIFO 自动排队：</strong>
+                  <strong>双引擎架构（无限画布 / 对话）与单账号并发 3：</strong>
                   <ul style="margin: 6px 0 0 18px; padding: 0; line-height: 1.7;">
-                    <li>每个 Pavo 账号默认并发上限为 <strong>3</strong>（可在「Token 管理」中为单账号覆盖，总槽位为所有已启用且未过期账号之和）。</li>
-                    <li>并发占满时，超额请求自动进入 <strong>FIFO 队列</strong>等待槽位释放，不会直接拒单；若多账号启用，失败时自动切换账号重试并记录 <code class="mono">token_failovers</code>。</li>
+                    <li>默认启用 <strong>无限画布模式（canvas）</strong>：同账号支持真实并发，默认每复用 30 次自动新建画布并每 1～3 次自动整理画布排版；返回体 <code class="mono">conversation_id</code> / <code class="mono">canvas_project_id</code> 为 <code class="mono">cvs_...</code>。可在「系统配置 → 生成与并发配置」切换为对话模式（<code class="mono">chat</code>，每次新建会话）。</li>
+                    <li>每个 Pavo 账号默认并发上限为 <strong>3</strong>（可在「Token 管理」单账号覆盖），超额请求自动进入 <strong>FIFO 队列</strong>排队等待，多账号场景失败自动故障切换并记录 <code class="mono">token_failovers</code>。</li>
                   </ul>
                 </div>
                 <div class="alert-box alert-warning-box" style="margin-bottom: 0;">
@@ -974,11 +989,14 @@ console.log(await res.json());`,
               </div>
 
               <div class="form-group" style="margin-bottom: 0;">
-                <div class="form-label">三、<code class="mono">creative_prompt_json</code> 结构规范（仅 <code class="mono">omni_to_video</code> 有效）</div>
+                <div class="form-label">三、<code class="mono">creative_prompt_json</code> 穿插 @ 块规范（仅 <code class="mono">omni_to_video</code> 有效，画布与会话双引擎通用）</div>
                 <p class="form-hint" style="margin-top: 0; margin-bottom: 10px;">
-                  <strong>默认行为（推荐大多数场景留空）：</strong>如果不传 <code class="mono">creative_prompt_json</code>，网关会自动按
-                  <code class="mono">[所有图片(source_index 从 1 递增) + 文本块 + 所有音频]</code>
-                  组装后再发给上游；只有在需要自定义图文穿插顺序（或直接引用已完成上传的 COS URL）时才需要手动传入。
+                  <strong>1. 留空默认组装：</strong>不传 <code class="mono">creative_prompt_json</code> 时，网关自动按
+                  <code class="mono">[所有图片(source_index=1..N) + 文本块 + 所有音频]</code> 顺序组装并发送。<br />
+                  <strong>2. 自定义文本穿插 @ 图 / @ 音（推荐 <code class="mono">source_index</code> 写法）：</strong>
+                  将 <code class="mono">{"type":"text","content":"..."}</code> 与 <code class="mono">{"type":"image","source_index":1}</code> / <code class="mono">{"type":"audio","source_index":1}</code> 按期望顺序穿插即可（<code class="mono">source_index</code> 分别对应 <code class="mono">images</code> 与 <code class="mono">audios</code> 的 1-based 下标；也可直接填对应外部 URL）。
+                  网关会自动将块中的 URL 绑定为上传后的 Pavo COS 地址，并在无限画布模式下自动补全 <code class="mono">fileName</code> 与音频总序号，调用方<strong>无需提前手动上传</strong>。<br />
+                  <strong>注意：</strong>无论使用 <code class="mono">source_index</code> 还是 URL，都必须同时在请求体 <code class="mono">images</code> / <code class="mono">audios</code> 中传入对应素材（以便网关上传并创建画布节点连线）。
                 </p>
                 <div class="cards-grid-2">
                   <div class="code-block">
